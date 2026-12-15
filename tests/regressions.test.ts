@@ -713,6 +713,63 @@ describe("H10/M2/M3: source discovery", () => {
         "}",
       ].join("\n"),
     );
+    write(
+      root,
+      "app/api/ts-shapes/non-null-wrapper/route.ts",
+      [
+        "export const GET = withAuth(async () => {",
+        "  return Response.json(1)",
+        "})!",
+        "function helper() { return createAdminClient() }",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/fn-expr-brace/route.ts",
+      [
+        "export const GET = async function ()",
+        "{",
+        "  return Response.json(createAdminClient())",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/fn-expr-ret/route.ts",
+      [
+        "export const GET = async function (): Promise<{ ok: boolean }>",
+        "{",
+        "  return Response.json(createAdminClient())",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/arrow-comment/route.ts",
+      [
+        "export const GET = async () =>",
+        "  // load current data",
+        "  Response.json(createAdminClient())",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/arrow-block-comment/route.ts",
+      [
+        "export const GET = async () =>",
+        "  /* load",
+        "     data */",
+        "  Response.json(createAdminClient())",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/cast-generic/route.ts",
+      [
+        "export const GET = handle as Promise<Response>",
+        "function helper() { return createAdminClient() }",
+      ].join("\n"),
+    );
     write(outside, "secret/route.ts", '"use server";\nexport const leak = "service_role";\n');
     mkdirSync(join(root, "app/api/linked"), { recursive: true });
     symlinkSync(join(outside, "secret/route.ts"), join(root, "app/api/linked/route.ts"));
@@ -768,6 +825,12 @@ describe("H10/M2/M3: source discovery", () => {
     expect(resolveSourceHint(sources, { id: "t4", method: "GET", path: "/api/ts-shapes/wrapper-ident" })).toBe("app/api/ts-shapes/wrapper-ident/route.ts:1");
     expect(resolveSourceHint(sources, { id: "t5", method: "GET", path: "/api/ts-shapes/trailing-comment" })).toBe("app/api/ts-shapes/trailing-comment/route.ts:1");
     expect(resolveSourceHint(sources, { id: "t6", method: "POST", path: "/api/ts-shapes/trailing-comment" })).toBe("app/api/ts-shapes/trailing-comment/route.ts:7");
+    expect(resolveSourceHint(sources, { id: "t7", method: "GET", path: "/api/ts-shapes/non-null-wrapper" })).toBe("app/api/ts-shapes/non-null-wrapper/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "t8", method: "GET", path: "/api/ts-shapes/fn-expr-brace" })).toBe("app/api/ts-shapes/fn-expr-brace/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "t9", method: "GET", path: "/api/ts-shapes/fn-expr-ret" })).toBe("app/api/ts-shapes/fn-expr-ret/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "t10", method: "GET", path: "/api/ts-shapes/arrow-comment" })).toBe("app/api/ts-shapes/arrow-comment/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "t11", method: "GET", path: "/api/ts-shapes/arrow-block-comment" })).toBe("app/api/ts-shapes/arrow-block-comment/route.ts:4");
+    expect(resolveSourceHint(sources, { id: "t12", method: "GET", path: "/api/ts-shapes/cast-generic" })).toBe("app/api/ts-shapes/cast-generic/route.ts:1");
   });
 });
 

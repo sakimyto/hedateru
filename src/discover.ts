@@ -147,11 +147,13 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
   let parenDepth = 0;
   let bracketDepth = 0;
   let angleDepth = 0;
+  let funcExprMode = false;
   let inBody = false;
   let sawParamOpen = false;
   let sawParamClose = false;
   let lastSigToken: ":" | "|" | "&" | "=>" | "other" = "other";
   let sawEquals = false;
+  let lastCodeLine = "";
   let inBlockComment = false;
   let quote: "'" | '"' | null = null;
   let inTemplate = false;
@@ -219,7 +221,27 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
       }
       if (!/\s/.test(ch)) codeEnd = i + 1;
 
-      if (isFunctionDecl) {
+      if (
+        !isFunctionDecl &&
+        !funcExprMode &&
+        sawEquals &&
+        parenDepth === 0 &&
+        bracketDepth === 0 &&
+        braceDepth === 0 &&
+        line.startsWith("function", i) &&
+        !/[A-Za-z0-9_$]/.test(line[i - 1] ?? "") &&
+        !/[A-Za-z0-9_$]/.test(line[i + 8] ?? "")
+      ) {
+        funcExprMode = true;
+        sawParamOpen = false;
+        sawParamClose = false;
+        angleDepth = 0;
+        lastSigToken = "other";
+        i += 8;
+        continue;
+      }
+
+      if (isFunctionDecl || funcExprMode) {
         if (!inBody) {
           if (ch === "(") {
             parenDepth++;
@@ -278,7 +300,13 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
               templateBraceDepths.pop();
               inTemplate = true;
             } else if (braceDepth === 0) {
-              return lineIdx + 1;
+              if (isFunctionDecl) return lineIdx + 1;
+              inBody = false;
+              funcExprMode = false;
+              sawParamOpen = false;
+              sawParamClose = false;
+              angleDepth = 0;
+              lastSigToken = "other";
             }
           }
         }
@@ -308,22 +336,55 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
       i++;
     }
 
-    if (!isFunctionDecl && !inBlockComment && !quote && !inTemplate && sawEquals && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-      const trimmedCode = line.slice(0, codeEnd).trimEnd();
-      const continuesLine = /(?:=>|[=,:(\[{.?&|<>+\-*/%!^])$/.test(trimmedCode);
+    const trimmedCode = line.slice(0, codeEnd).trimEnd();
+    if (trimmedCode.length > 0) lastCodeLine = trimmedCode;
+
+    if (!isFunctionDecl && !funcExprMode && !inBlockComment && !quote && !inTemplate && sawEquals && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
       const nextCode = nextCodeLine(lines, lineIdx + 1);
-      const nextContinues = nextCode !== null && /^\s*(?:\.|,|\?|:|&&|\|\||\?\?|=>|\+|-|\)|\]|\}|as\b|satisfies\b)/.test(nextCode);
-      if (!continuesLine && !nextContinues) return lineIdx + 1;
+      const nextContinues = nextCode !== null && /^\s*(?:\.|,|\?|:|&&|\|\||\?\?|=>|\+|-|\(|\[|\)|\]|\}|as\b|satisfies\b)/.test(nextCode);
+      if (!continuesCodeLine(lastCodeLine) && !nextContinues) return lineIdx + 1;
     }
   }
   return lines.length;
 }
 
+function continuesCodeLine(code: string): boolean {
+  if (!code) return false;
+  if (/(?:=>|\s>+|[=,:(?\[{.&|<*/%^~])$/.test(code)) return true;
+  if (/(?:^|[^+])\+$|(?:^|[^-])-$/.test(code)) return true;
+  if (/(?:^|[\s=,:(\[{.?&|<>+\-*/%^~])!$/.test(code)) return true;
+  return /(?:^|[\s(\[{=,:;?])(?:as|satisfies|await|typeof|new|in|of|instanceof)$/.test(code);
+}
+
 function nextCodeLine(lines: readonly string[], startIdx: number): string | null {
+  let inBlock = false;
   for (let i = startIdx; i < lines.length; i++) {
-    const trimmed = lines[i]!.trim();
-    if (!trimmed || trimmed.startsWith("//")) continue;
-    return trimmed;
+    let s = lines[i]!;
+    if (inBlock) {
+      const end = s.indexOf("*/");
+      if (end < 0) continue;
+      s = s.slice(end + 2);
+      inBlock = false;
+    }
+    for (;;) {
+      s = s.trimStart();
+      if (!s || s.startsWith("//")) {
+        s = "";
+        break;
+      }
+      if (s.startsWith("/*")) {
+        const end = s.indexOf("*/", 2);
+        if (end < 0) {
+          inBlock = true;
+          s = "";
+          break;
+        }
+        s = s.slice(end + 2);
+        continue;
+      }
+      break;
+    }
+    if (s.trim()) return s.trim();
   }
   return null;
 }
