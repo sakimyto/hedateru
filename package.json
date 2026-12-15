@@ -1,0 +1,35 @@
+{
+  "name": "@sakimyto/hedateru",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Zero-test real-runtime AuthZ, RLS & multi-tenant cross-tenant leak oracle (CLI & MCP).",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md"
+  ],
+  "bin": {
+    "hedateru": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0"
+  }
+}
