@@ -3,6 +3,7 @@
 // Symlinks are skipped, every file must resolve inside the root, and each read is bounded.
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import ts from "typescript";
 import { readBoundedFile } from "./bounded-read.ts";
 import type { TargetProbeSpec } from "./types.ts";
 
@@ -30,7 +31,6 @@ const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "dist", "build", "ou
 const CODE_FILE = /\.(?:ts|tsx|js|jsx|mjs)$/;
 const ROUTE_FILE = /(?:^|\/)app\/(api\/(?:.+\/)?)route\.(?:ts|tsx|js|mjs)$/;
 const ACTION_PATH = /(?:^|\/)app\/(?:.+\/)?actions\.(?:ts|tsx|js)$|(?:^|\/)src\/actions\/.+\.(?:ts|tsx|js)$/;
-const EXPORT = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?\s+|const\s+|let\s+)([A-Za-z_$][\w$]*)/;
 const QUERY = /\.from\(|\.select\(|\bprisma\.\w+\.\w+\(|\b(?:SELECT|UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s/;
 const TENANT_SCOPE = /tenant|org_?id|organization|workspace_?id/i;
 const LINE_HINTS: readonly [SourceHintKind, RegExp][] = [
@@ -85,12 +85,10 @@ export function discoverProjectSources(rootDir: string): DiscoveredSource[] {
     const isAction = !route && (hasUseServerDirective(text) || ACTION_PATH.test(file));
     if (!route && !isAction) continue;
     const lines = text.split("\n");
-    const exports: { name: string; line: number; endLine: number }[] = [];
+    const exports = extractExports(file, text);
     const hints: SourceHint[] = [];
     const hint = (kind: SourceHintKind, index: number) => hints.push({ kind, line: index + 1, sourceHint: `${file}:${index + 1}` });
     lines.forEach((line, i) => {
-      const exported = EXPORT.exec(line);
-      if (exported) exports.push({ name: exported[1]!, line: i + 1, endLine: exportBlockEnd(lines, i) });
       for (const [kind, pattern] of LINE_HINTS) if (pattern.test(line)) hint(kind, i);
     });
     // A query with no tenant scope, judged per isolated block: module prologue and each export's true brace range.
@@ -132,261 +130,49 @@ export function resolveSourceHint(sources: readonly DiscoveredSource[], target: 
   return null;
 }
 
-/** A hint inside exactly this export's brace block, else the export line itself. */
+/** A hint inside exactly this export's AST span, else the export line itself. */
 function pickLine(source: DiscoveredSource, handler: { readonly name: string; readonly line: number; readonly endLine?: number }): string {
   const nextExport = source.exports.find((e) => e.line > handler.line)?.line ?? Infinity;
-  const end = handler.endLine !== undefined ? Math.min(handler.endLine, nextExport - 1) : nextExport - 1;
+  const end = handler.endLine ?? nextExport - 1;
   const inside = source.hints.find((h) => h.line >= handler.line && h.line <= end);
   return inside?.sourceHint ?? `${source.file}:${handler.line}`;
 }
 
-/** 1-based inclusive end line of an export starting at `startIndex` (0-based), ignoring strings/comments. */
-function exportBlockEnd(lines: readonly string[], startIndex: number): number {
-  const isFunctionDecl = /^\s*export\s+(?:default\s+)?(?:async\s+)?function\b/.test(lines[startIndex]!);
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let angleDepth = 0;
-  let funcExprMode = false;
-  let inBody = false;
-  let sawParamOpen = false;
-  let sawParamClose = false;
-  let lastSigToken: ":" | "|" | "&" | "=>" | "other" = "other";
-  let sawEquals = false;
-  let lastCodeLine = "";
-  let inBlockComment = false;
-  let quote: "'" | '"' | null = null;
-  let inTemplate = false;
-  const templateBraceDepths: number[] = [];
-
-  for (let lineIdx = startIndex; lineIdx < lines.length; lineIdx++) {
-    const line = lines[lineIdx]!;
-    if (lineIdx > startIndex && !inBlockComment && !quote && !inTemplate && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && !inBody) {
-      if (EXPORT.test(line)) return lineIdx;
-    }
-    let codeEnd = 0;
-    let i = 0;
-    while (i < line.length) {
-      const ch = line[i]!;
-      const next = line[i + 1];
-      if (inBlockComment) {
-        if (ch === "*" && next === "/") {
-          inBlockComment = false;
-          i += 2;
-        } else i++;
-        continue;
-      }
-      if (quote) {
-        if (ch === "\\") {
-          i += 2;
-          continue;
-        }
-        if (ch === quote) quote = null;
-        i++;
-        continue;
-      }
-      if (inTemplate) {
-        if (ch === "\\") {
-          i += 2;
-          continue;
-        }
-        if (ch === "$" && next === "{") {
-          templateBraceDepths.push(braceDepth);
-          braceDepth++;
-          inTemplate = false;
-          i += 2;
-          continue;
-        }
-        if (ch === "`") inTemplate = false;
-        i++;
-        continue;
-      }
-      if (ch === "/" && next === "/") break;
-      if (ch === "/" && next === "*") {
-        inBlockComment = true;
-        i += 2;
-        continue;
-      }
-      if (ch === "'" || ch === '"') {
-        quote = ch;
-        lastSigToken = "other";
-        i++;
-        continue;
-      }
-      if (ch === "`") {
-        inTemplate = true;
-        lastSigToken = "other";
-        i++;
-        continue;
-      }
-      if (!/\s/.test(ch)) codeEnd = i + 1;
-
-      if (
-        !isFunctionDecl &&
-        !funcExprMode &&
-        sawEquals &&
-        parenDepth === 0 &&
-        bracketDepth === 0 &&
-        braceDepth === 0 &&
-        line.startsWith("function", i) &&
-        !/[A-Za-z0-9_$]/.test(line[i - 1] ?? "") &&
-        !/[A-Za-z0-9_$]/.test(line[i + 8] ?? "")
-      ) {
-        funcExprMode = true;
-        sawParamOpen = false;
-        sawParamClose = false;
-        angleDepth = 0;
-        lastSigToken = "other";
-        i += 8;
-        continue;
-      }
-
-      if (isFunctionDecl || funcExprMode) {
-        if (!inBody) {
-          if (ch === "(") {
-            parenDepth++;
-            sawParamOpen = true;
-          } else if (ch === ")" && parenDepth > 0) {
-            parenDepth--;
-            if (parenDepth === 0 && sawParamOpen && !sawParamClose) {
-              sawParamClose = true;
-              angleDepth = 0;
-              lastSigToken = "other";
-            }
-          } else if (ch === "[") bracketDepth++;
-          else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-          else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-            if (ch === "<") {
-              angleDepth++;
-              lastSigToken = "other";
-            } else if (ch === ">" && line[i - 1] !== "=" && angleDepth > 0) {
-              angleDepth--;
-              lastSigToken = "other";
-            } else if (ch === "=" && next === ">") {
-              lastSigToken = "=>";
-              i += 2;
-              continue;
-            } else if (ch === ":" || ch === "|" || ch === "&") {
-              lastSigToken = ch;
-            } else if (ch === "{") {
-              if (sawParamClose && angleDepth === 0 && lastSigToken !== ":" && lastSigToken !== "|" && lastSigToken !== "&" && lastSigToken !== "=>") {
-                inBody = true;
-                braceDepth = 1;
-              } else {
-                braceDepth++;
-                lastSigToken = "other";
-              }
-            } else if (ch === ";" && angleDepth === 0) {
-              return lineIdx + 1;
-            } else if (!/\s/.test(ch)) {
-              lastSigToken = "other";
-            }
-          } else if (ch === "{") {
-            braceDepth++;
-          } else if (ch === "}" && braceDepth > 0) {
-            braceDepth--;
-            if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
-              templateBraceDepths.pop();
-              inTemplate = true;
-            } else if (braceDepth === 0) {
-              lastSigToken = "other";
-            }
-          }
-        } else {
-          if (ch === "{") braceDepth++;
-          else if (ch === "}" && braceDepth > 0) {
-            braceDepth--;
-            if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
-              templateBraceDepths.pop();
-              inTemplate = true;
-            } else if (braceDepth === 0) {
-              if (isFunctionDecl) return lineIdx + 1;
-              inBody = false;
-              funcExprMode = false;
-              sawParamOpen = false;
-              sawParamClose = false;
-              angleDepth = 0;
-              lastSigToken = "other";
-            }
-          }
-        }
-        i++;
-        continue;
-      }
-
-      // Variable export (`export const` / `export let`)
-      if (ch === "(") parenDepth++;
-      else if (ch === ")" && parenDepth > 0) parenDepth--;
-      else if (ch === "[") bracketDepth++;
-      else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-      else if (ch === "{") braceDepth++;
-      else if (ch === "}" && braceDepth > 0) {
-        braceDepth--;
-        if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
-          templateBraceDepths.pop();
-          inTemplate = true;
-        }
-      } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-        if (ch === "=" && next !== "=" && next !== ">" && line[i - 1] !== "!" && line[i - 1] !== "<" && line[i - 1] !== ">") {
-          sawEquals = true;
-        } else if (ch === ";") {
-          return lineIdx + 1;
-        }
-      }
-      i++;
-    }
-
-    const trimmedCode = line.slice(0, codeEnd).trimEnd();
-    if (trimmedCode.length > 0) lastCodeLine = trimmedCode;
-
-    if (!isFunctionDecl && !funcExprMode && !inBlockComment && !quote && !inTemplate && sawEquals && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-      const nextCode = nextCodeLine(lines, lineIdx + 1);
-      const nextContinues = nextCode !== null && /^\s*(?:\.|,|\?|:|&&|\|\||\?\?|=>|\+|-|\(|\[|\)|\]|\}|as\b|satisfies\b)/.test(nextCode);
-      if (!continuesCodeLine(lastCodeLine) && !nextContinues) return lineIdx + 1;
-    }
-  }
-  return lines.length;
+function scriptKindOf(file: string): ts.ScriptKind {
+  if (file.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (file.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  if (file.endsWith(".js") || file.endsWith(".mjs")) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
 }
 
-function continuesCodeLine(code: string): boolean {
-  if (!code) return false;
-  if (/(?:=>|\s>+|[=,:(?\[{.&|<*/%^~])$/.test(code)) return true;
-  if (/(?:^|[^+])\+$|(?:^|[^-])-$/.test(code)) return true;
-  if (/(?:^|[\s=,:(\[{.?&|<>+\-*/%^~])!$/.test(code)) return true;
-  return /(?:^|[\s(\[{=,:;?])(?:as|satisfies|await|typeof|new|in|of|instanceof)$/.test(code);
-}
-
-function nextCodeLine(lines: readonly string[], startIdx: number): string | null {
-  let inBlock = false;
-  for (let i = startIdx; i < lines.length; i++) {
-    let s = lines[i]!;
-    if (inBlock) {
-      const end = s.indexOf("*/");
-      if (end < 0) continue;
-      s = s.slice(end + 2);
-      inBlock = false;
-    }
-    for (;;) {
-      s = s.trimStart();
-      if (!s || s.startsWith("//")) {
-        s = "";
-        break;
-      }
-      if (s.startsWith("/*")) {
-        const end = s.indexOf("*/", 2);
-        if (end < 0) {
-          inBlock = true;
-          s = "";
-          break;
+/** Exact 1-based [line, endLine] spans of top-level exported handlers/actions via TypeScript AST. */
+function extractExports(file: string, text: string): { name: string; line: number; endLine: number }[] {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, scriptKindOf(file));
+  const spanOf = (node: ts.Node) => ({
+    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+    endLine: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1,
+  });
+  const out: { name: string; line: number; endLine: number }[] = [];
+  for (const stmt of sf.statements) {
+    if (!ts.canHaveModifiers(stmt) || !ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      if (!stmt.body) continue; // skip bodyless overload signatures
+      out.push({ name: stmt.name.text, ...spanOf(stmt) });
+    } else if (ts.isVariableStatement(stmt)) {
+      const decls = stmt.declarationList.declarations;
+      for (const decl of decls) {
+        const span = decls.length === 1 ? spanOf(stmt) : spanOf(decl);
+        if (ts.isIdentifier(decl.name)) {
+          out.push({ name: decl.name.text, ...span });
+        } else if (ts.isObjectBindingPattern(decl.name)) {
+          for (const el of decl.name.elements) {
+            if (ts.isIdentifier(el.name)) out.push({ name: el.name.text, ...span });
+          }
         }
-        s = s.slice(end + 2);
-        continue;
       }
-      break;
     }
-    if (s.trim()) return s.trim();
   }
-  return null;
+  return out;
 }
 
 type SegmentKind = "static" | "dynamic" | "catch-all" | "optional-catch-all";
