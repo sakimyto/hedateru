@@ -17,6 +17,7 @@ import {
   MAX_MESSAGE_BYTES,
   OFP_MAX_BYTES,
   canaryToken,
+  computeHedateruReproHash,
   createFrameReader,
   discoverProjectSources,
   exitCodeOf,
@@ -401,11 +402,38 @@ describe("H4/H5/H6: the config boundary", () => {
       { id: "anon", role: "anon", tenantId: null, headers: {}, cookies: { s: "victim" } },
       { id: "anon", role: "anon", tenantId: null, headers: { Authorization: "Bearer victim" }, cookies: {} },
       { id: "anon", role: "anon", tenantId: null, headers: { Authorization: "   " }, cookies: {} },
+      { id: "anon", role: "anon", tenantId: null, headers: { "X-Custom-Auth": "victim" }, cookies: {} },
     ]) {
       expect(errorsOf({ principals: { ...PRINCIPALS, anon: anonBad }, targets: [readTarget()] })).toContain(
         "principals.anon: anonymous principal cannot send cookies or credential headers",
       );
     }
+
+    for (const extra of [
+      { DNT: "1" },
+      { Priority: "u=1" },
+      { "Save-Data": "on" },
+      { "x-api-key": "other" },
+    ]) {
+      const sameCookie = {
+        principals: {
+          ...PRINCIPALS,
+          attacker: { ...PRINCIPALS.attacker, headers: extra, cookies: { s: "victim" } },
+        },
+        targets: [readTarget()],
+      };
+      expect(errorsOf(sameCookie)).toContain("principals: victim and attacker must use different credentials");
+    }
+
+    const supabaseSharedKey = {
+      principals: {
+        victim: { id: "victim", role: "victim", tenantId: "t_a", headers: { apikey: "public-anon-key", Authorization: "Bearer tok-a" }, cookies: {} },
+        attacker: { id: "attacker", role: "attacker", tenantId: "t_b", headers: { apikey: "public-anon-key", Authorization: "Bearer tok-b" }, cookies: {} },
+        anon: PRINCIPALS.anon,
+      },
+      targets: [readTarget()],
+    };
+    expect(errorsOf(supabaseSharedKey)).toEqual([]);
   });
 });
 
@@ -621,6 +649,70 @@ describe("H10/M2/M3: source discovery", () => {
         "}",
       ].join("\n"),
     );
+    write(
+      root,
+      "app/api/ts-shapes/promise-obj/route.ts",
+      [
+        "export async function GET(_req: Request): Promise<{ ok: boolean }> {",
+        "  if (false) return Response.json({ ok: false });",
+        "  if (false) return Response.json({ ok: false });",
+        "  if (false) return Response.json({ ok: false });",
+        "  return createAdminClient();",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/promise-multiline/route.ts",
+      [
+        "export async function GET(_req: Request): Promise<",
+        "  { ok: boolean }",
+        "> {",
+        "  const a = 1;",
+        "  const b = 2;",
+        "  const c = 3;",
+        "  return createAdminClient();",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/wrapper-arrow/route.ts",
+      [
+        "export const GET = withAuth(async () => Response.json(1))",
+        "function unusedHelper() {",
+        "  return createAdminClient();",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/wrapper-ident/route.ts",
+      [
+        "export const GET = withAuth(handle)",
+        "function unusedHelper() {",
+        "  return createAdminClient();",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/trailing-comment/route.ts",
+      [
+        "export async function GET() {",
+        "  return Response.json({ ok: true });",
+        "} // done",
+        "function afterFn() {",
+        "  return createAdminClient();",
+        "}",
+        "export const POST = async () => {",
+        "  return Response.json({ ok: true });",
+        "} // done",
+        "function afterConst() {",
+        "  return createAdminClient();",
+        "}",
+      ].join("\n"),
+    );
     write(outside, "secret/route.ts", '"use server";\nexport const leak = "service_role";\n');
     mkdirSync(join(root, "app/api/linked"), { recursive: true });
     symlinkSync(join(outside, "secret/route.ts"), join(root, "app/api/linked/route.ts"));
@@ -670,6 +762,12 @@ describe("H10/M2/M3: source discovery", () => {
     expect(resolveSourceHint(sources, { id: "h", method: "GET", path: "/api/helper-after" })).toBe("app/api/helper-after/route.ts:1");
     expect(resolveSourceHint(sources, { id: "h", method: "POST", path: "/api/helper-after" })).toBe("app/api/helper-after/route.ts:7");
     expect(resolveSourceHint(sources, { id: "m", method: "GET", path: "/api/multiline-ret" })).toBe("app/api/multiline-ret/route.ts:7");
+    expect(resolveSourceHint(sources, { id: "t1", method: "GET", path: "/api/ts-shapes/promise-obj" })).toBe("app/api/ts-shapes/promise-obj/route.ts:5");
+    expect(resolveSourceHint(sources, { id: "t2", method: "GET", path: "/api/ts-shapes/promise-multiline" })).toBe("app/api/ts-shapes/promise-multiline/route.ts:7");
+    expect(resolveSourceHint(sources, { id: "t3", method: "GET", path: "/api/ts-shapes/wrapper-arrow" })).toBe("app/api/ts-shapes/wrapper-arrow/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "t4", method: "GET", path: "/api/ts-shapes/wrapper-ident" })).toBe("app/api/ts-shapes/wrapper-ident/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "t5", method: "GET", path: "/api/ts-shapes/trailing-comment" })).toBe("app/api/ts-shapes/trailing-comment/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "t6", method: "POST", path: "/api/ts-shapes/trailing-comment" })).toBe("app/api/ts-shapes/trailing-comment/route.ts:7");
   });
 });
 
@@ -803,6 +901,14 @@ describe("H11: MCP framing is bounded and recovers", () => {
     }
     const falseBodyNewline = await exchange('Content-Length: -5\r\n\r\n{"note":"Content-Length: 5"}\n', frame(ping(7)));
     expect(falseBodyNewline.map((r) => r.error?.code ?? r.id)).toEqual([-32700, 7]);
+  });
+
+  test("H11: a rejected frame's body is never executed as a separate JSON-RPC request", async () => {
+    const ping8Line = `${JSON.stringify(ping(8))}\n`;
+    for (const bad of [`Content-Length: 38\r\nBadHeaderWithoutColon\r\n\r\n${ping8Line}`, `Content-Length: 38\r\n${ping8Line}`]) {
+      const replies = await exchange(bad, frame(ping(9)));
+      expect(replies.map((r) => r.error?.code ?? r.id)).toEqual([-32700, 9]);
+    }
   });
 
   test("H11: exact MAX_HEADER_BYTES acceptance is invariant to chunk splits", async () => {
@@ -964,6 +1070,57 @@ describe("M4/M5/M6: bounded, canonical, non-echoing input", () => {
     const reinput = await runCli(["feedback", "pack", file("reinput24.json", packed.stdout)]);
     expect(reinput.code).toBe(0);
     expect(JSON.parse(reinput.stdout)).toEqual(JSON.parse(packed.stdout));
+  });
+
+  test("N1: an exact 4096-byte canonical capsule round-trips through feedback pack with exit 0", async () => {
+    const findings: {
+      code: "CROSS_TENANT_READ_LEAK";
+      invariantId: "no-cross-tenant-read";
+      layer: "cache" | "storage" | "api-route" | "app-server-action";
+      principal: "anon" | "attacker" | "attacker+spoof";
+      method: "GET" | "POST" | "DELETE";
+    }[] = [];
+    const serialize = (list: typeof findings) => {
+      const body = {
+        schema: "ofp/1" as const,
+        tool: "hedateru" as const,
+        version: "0.1.0" as const,
+        exitCode: 1 as const,
+        partial: false,
+        summary: { errorCount: list.length, incompleteCount: 0, checksRun: list.length },
+        findings: list,
+      };
+      return JSON.stringify({ ...body, reproHash: computeHedateruReproHash(body) });
+    };
+    const mk = (): (typeof findings)[number] => ({
+      code: "CROSS_TENANT_READ_LEAK",
+      invariantId: "no-cross-tenant-read",
+      layer: "cache",
+      principal: "anon",
+      method: "GET",
+    });
+    while (Buffer.byteLength(serialize([...findings, mk()]), "utf8") <= OFP_MAX_BYTES) findings.push(mk());
+    for (const f of findings) {
+      if (OFP_MAX_BYTES - Buffer.byteLength(serialize(findings), "utf8") >= 12) f.layer = "app-server-action";
+    }
+    for (const f of findings) {
+      if (OFP_MAX_BYTES - Buffer.byteLength(serialize(findings), "utf8") >= 10) f.principal = "attacker+spoof";
+    }
+    for (const f of findings) {
+      const rem = OFP_MAX_BYTES - Buffer.byteLength(serialize(findings), "utf8");
+      if (rem >= 3) f.method = "DELETE";
+      else if (rem >= 1) f.method = "POST";
+    }
+    const exactCapsule = serialize(findings);
+    expect(Buffer.byteLength(exactCapsule, "utf8")).toBe(OFP_MAX_BYTES);
+    expect(parseHedateruOfp(exactCapsule).ok).toBe(true);
+
+    const out = await runCli(["feedback", "pack", file("exact4096.json", exactCapsule)]);
+    expect(out.code).toBe(0);
+    expect(Buffer.byteLength(out.stdout, "utf8")).toBe(OFP_MAX_BYTES);
+    const roundtrip = await runCli(["feedback", "pack", file("roundtrip4096.json", out.stdout)]);
+    expect(roundtrip.code).toBe(0);
+    expect(roundtrip.stdout).toBe(out.stdout);
   });
 });
 

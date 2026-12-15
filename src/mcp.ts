@@ -76,8 +76,8 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
   };
 
   /**
-   * Detect an unterminated malformed header line immediately followed by a new header or JSON body
-   * (e.g. `Content-Length: nope\r\nContent-Length: 40\r\n\r\n...` or `Content-Length: nope\n{...}`).
+   * Detect an unterminated malformed-length header line immediately followed by a new header or
+   * JSON body (`Content-Length: nope\r\nContent-Length: 40\r\n\r\n...` or `Content-Length: nope\n{...}`).
    * Returns the byte offset of the recovery boundary when found.
    */
   const unterminatedBoundary = (atEof: boolean): number | null => {
@@ -88,9 +88,9 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
     while (offset < cap) {
       const nl = buffer.indexOf(0x0a, offset);
       if (nl < 0 || nl >= cap) {
-        if (lineIndex > 0) {
+        if (lineIndex > 0 && sawBadLength) {
           const rest = buffer.subarray(offset, cap).toString("latin1");
-          if (/^\s*[\[{]/.test(rest) || (atEof && rest.trim().length > 0 && !HEADER_LINE.test(rest))) return offset;
+          if (/^\s*\{/.test(rest) || (atEof && rest.trim().length > 0 && !HEADER_LINE.test(rest))) return offset;
         }
         return null;
       }
@@ -98,13 +98,33 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
       const line = buffer.subarray(offset, lineEnd).toString("latin1");
       if (line.length === 0) return null; // normal header block blank line (\r\n\r\n or \n\n)
       const parsed = HEADER_LINE.exec(line);
-      if (!parsed) return lineIndex > 0 ? offset : null;
-      if (lineIndex > 0 && sawBadLength && HEADER_START.test(line)) return offset;
+      if (lineIndex > 0 && sawBadLength && (HEADER_START.test(line) || /^\s*\{/.test(line))) return offset;
+      if (!parsed) return null;
       if (parsed[1]!.toLowerCase() === "content-length" && !isValidContentLengthValue(parsed[2]!)) {
         sawBadLength = true;
       }
       offset = nl + 1;
       lineIndex++;
+    }
+    return null;
+  };
+
+  /**
+   * When a `\r\n\r\n` delimiter belongs to a later valid frame after a valid-number header that missed
+   * its blank line and spilled over its own body (e.g. `Content-Length: 38\r\n{body}\nContent-Length: 38\r\n\r\n`),
+   * return the byte offset of that later `HEADER_START` so only the corrupted earlier frame is dropped.
+   */
+  const spilledHeaderBoundary = (end: number): number | null => {
+    let offset = 0;
+    let sawNonHeader = false;
+    while (offset < end) {
+      const nl = buffer.indexOf(0x0a, offset);
+      const next = nl >= 0 && nl < end ? nl + 1 : end;
+      const lineEnd = next > offset && buffer[next - 1] === 0x0a ? (next - 1 > offset && buffer[next - 2] === 0x0d ? next - 2 : next - 1) : next;
+      const line = buffer.subarray(offset, lineEnd).toString("latin1");
+      if (!HEADER_LINE.test(line)) sawNonHeader = true;
+      else if (sawNonHeader && HEADER_START.test(line)) return offset;
+      offset = next;
     }
     return null;
   };
@@ -156,6 +176,13 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
         if (end < 0) return;
         const length = contentLength(buffer.subarray(0, end).toString("latin1"));
         if (length === null || length > MAX_MESSAGE_BYTES) {
+          const spilled = spilledHeaderBoundary(end);
+          if (spilled !== null) {
+            if (!recovering) emit({ kind: "error", framing: "content-length" });
+            buffer = buffer.subarray(spilled);
+            recovering = true;
+            continue;
+          }
           fail("content-length", end + 4, start[0].length);
           continue;
         }

@@ -12,37 +12,23 @@ const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const MAX_TARGETS = 64;
 const CANARY = "{canary}";
-/** Negotiation and transport headers never authenticate a principal or override POST content-type identity. */
-const NON_CREDENTIAL_HEADERS = new Set([
-  "accept",
-  "accept-charset",
-  "accept-encoding",
-  "accept-language",
-  "cache-control",
-  "connection",
-  "content-encoding",
-  "content-language",
-  "content-length",
-  "content-type",
-  "host",
-  "if-match",
-  "if-modified-since",
-  "if-none-match",
-  "if-range",
-  "if-unmodified-since",
-  "keep-alive",
-  "origin",
-  "pragma",
-  "range",
-  "referer",
-  "te",
-  "upgrade-insecure-requests",
-  "user-agent",
+/** Only recognized authentication/session headers count as credentials; unrelated request headers never distinguish principals. */
+const AUTH_HEADER_NAMES = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "apikey",
+  "api-key",
+  "x-api-key",
+  "x-auth-token",
+  "x-access-token",
+  "x-id-token",
+  "x-session-id",
+  "x-session-token",
+  "x-supabase-auth",
 ]);
-const isCredentialHeaderName = (name: string) => {
-  const lower = name.toLowerCase();
-  return !NON_CREDENTIAL_HEADERS.has(lower) && !lower.startsWith("sec-");
-};
+const PER_USER_SESSION_HEADERS = new Set(["cookie", "authorization", "proxy-authorization"]);
+const ANON_SAFE_HEADERS = new Set(["accept", "accept-language", "content-type"]);
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
@@ -71,11 +57,11 @@ export function effectiveHeaders(p: Pick<PrincipalSpec, "headers" | "cookies">):
   return headers;
 }
 
-/** Only credential headers/cookies count toward identity, with cookie pairs normalized and deduplicated. */
+/** Only allowlisted auth headers/cookies count toward identity, with cookie pairs normalized and deduplicated. */
 function credentialEntries(p: Pick<PrincipalSpec, "headers" | "cookies">): [string, string][] {
   const entries: [string, string][] = [];
   for (const [k, v] of Object.entries(effectiveHeaders(p))) {
-    if (!isCredentialHeaderName(k)) continue;
+    if (!AUTH_HEADER_NAMES.has(k)) continue;
     const normalized =
       k === "cookie"
         ? [...new Set(v.split(";").map((c) => c.trim()).filter(Boolean))].sort().join("; ")
@@ -87,6 +73,14 @@ function credentialEntries(p: Pick<PrincipalSpec, "headers" | "cookies">): [stri
 
 function credentialKey(p: Pick<PrincipalSpec, "headers" | "cookies">): string {
   return JSON.stringify(credentialEntries(p));
+}
+
+function sharesSessionCredential(a: PrincipalSpec, b: PrincipalSpec): boolean {
+  const mapA = new Map(credentialEntries(a));
+  for (const [k, v] of credentialEntries(b)) {
+    if (PER_USER_SESSION_HEADERS.has(k) && mapA.get(k) === v) return true;
+  }
+  return false;
 }
 
 export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
@@ -130,7 +124,7 @@ export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
     const headers = record(v.headers, `${where}.headers`, HEADER_NAME);
     const cookies = record(v.cookies, `${where}.cookies`, HEADER_NAME);
     const credCount = credentialEntries({ headers, cookies }).length;
-    if (role === "anon" && (Object.keys(cookies).length > 0 || Object.keys(headers).some(isCredentialHeaderName))) {
+    if (role === "anon" && (Object.keys(cookies).length > 0 || Object.keys(headers).some((k) => !ANON_SAFE_HEADERS.has(k.toLowerCase())))) {
       err(`${where}: anonymous principal cannot send cookies or credential headers`);
     }
     if (role !== "anon" && credCount === 0) err(`${where}: needs headers or cookies that authenticate it`);
@@ -190,7 +184,9 @@ export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
   const attacker = principal(principals.attacker, "attacker");
   const anon = principal(principals.anon, "anon");
   if (victim && attacker && victim.tenantId === attacker.tenantId) err("principals: victim and attacker must be in different tenants");
-  if (victim && attacker && credentialKey(victim) === credentialKey(attacker)) err("principals: victim and attacker must use different credentials");
+  if (victim && attacker && (credentialKey(victim) === credentialKey(attacker) || sharesSessionCredential(victim, attacker))) {
+    err("principals: victim and attacker must use different credentials");
+  }
   const rawTargets = Array.isArray(raw.targets) ? raw.targets : (err("targets: expected an array"), []);
   if (rawTargets.length === 0 || rawTargets.length > MAX_TARGETS) err(`targets: expected 1 to ${MAX_TARGETS} entries`);
   const targets = rawTargets.map(target);

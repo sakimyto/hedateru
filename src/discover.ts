@@ -146,10 +146,12 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
   let braceDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
-  let sawBodyBlock = false;
-  let sawCallableKeyword = false;
-  let sawCallBody = false;
-  let justClosedTopBrace = false;
+  let angleDepth = 0;
+  let inBody = false;
+  let sawParamOpen = false;
+  let sawParamClose = false;
+  let lastSigToken: ":" | "|" | "&" | "=>" | "other" = "other";
+  let sawEquals = false;
   let inBlockComment = false;
   let quote: "'" | '"' | null = null;
   let inTemplate = false;
@@ -157,7 +159,7 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
 
   for (let lineIdx = startIndex; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx]!;
-    if (lineIdx > startIndex && !inBlockComment && !quote && !inTemplate && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+    if (lineIdx > startIndex && !inBlockComment && !quote && !inTemplate && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && !inBody) {
       if (EXPORT.test(line)) return lineIdx;
     }
     let codeEnd = 0;
@@ -205,60 +207,125 @@ function exportBlockEnd(lines: readonly string[], startIndex: number): number {
       }
       if (ch === "'" || ch === '"') {
         quote = ch;
+        lastSigToken = "other";
         i++;
         continue;
       }
       if (ch === "`") {
         inTemplate = true;
+        lastSigToken = "other";
         i++;
         continue;
       }
       if (!/\s/.test(ch)) codeEnd = i + 1;
-      if (!/\s/.test(ch) && ch !== "{" && justClosedTopBrace) return lineIdx + 1;
-      justClosedTopBrace = false;
 
-      if (!isFunctionDecl) {
-        if (ch === "=" && next === ">") sawCallableKeyword = true;
-        else if (line.startsWith("function", i) && !/[A-Za-z0-9_$]/.test(line[i - 1] ?? "") && !/[A-Za-z0-9_$]/.test(line[i + 8] ?? "")) {
-          sawCallableKeyword = true;
+      if (isFunctionDecl) {
+        if (!inBody) {
+          if (ch === "(") {
+            parenDepth++;
+            sawParamOpen = true;
+          } else if (ch === ")" && parenDepth > 0) {
+            parenDepth--;
+            if (parenDepth === 0 && sawParamOpen && !sawParamClose) {
+              sawParamClose = true;
+              angleDepth = 0;
+              lastSigToken = "other";
+            }
+          } else if (ch === "[") bracketDepth++;
+          else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+          else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+            if (ch === "<") {
+              angleDepth++;
+              lastSigToken = "other";
+            } else if (ch === ">" && line[i - 1] !== "=" && angleDepth > 0) {
+              angleDepth--;
+              lastSigToken = "other";
+            } else if (ch === "=" && next === ">") {
+              lastSigToken = "=>";
+              i += 2;
+              continue;
+            } else if (ch === ":" || ch === "|" || ch === "&") {
+              lastSigToken = ch;
+            } else if (ch === "{") {
+              if (sawParamClose && angleDepth === 0 && lastSigToken !== ":" && lastSigToken !== "|" && lastSigToken !== "&" && lastSigToken !== "=>") {
+                inBody = true;
+                braceDepth = 1;
+              } else {
+                braceDepth++;
+                lastSigToken = "other";
+              }
+            } else if (ch === ";" && angleDepth === 0) {
+              return lineIdx + 1;
+            } else if (!/\s/.test(ch)) {
+              lastSigToken = "other";
+            }
+          } else if (ch === "{") {
+            braceDepth++;
+          } else if (ch === "}" && braceDepth > 0) {
+            braceDepth--;
+            if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
+              templateBraceDepths.pop();
+              inTemplate = true;
+            } else if (braceDepth === 0) {
+              lastSigToken = "other";
+            }
+          }
+        } else {
+          if (ch === "{") braceDepth++;
+          else if (ch === "}" && braceDepth > 0) {
+            braceDepth--;
+            if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
+              templateBraceDepths.pop();
+              inTemplate = true;
+            } else if (braceDepth === 0) {
+              return lineIdx + 1;
+            }
+          }
         }
+        i++;
+        continue;
       }
 
+      // Variable export (`export const` / `export let`)
       if (ch === "(") parenDepth++;
       else if (ch === ")" && parenDepth > 0) parenDepth--;
       else if (ch === "[") bracketDepth++;
       else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-      else if (ch === "{") {
-        if (!isFunctionDecl && sawCallableKeyword && braceDepth === 0) sawCallBody = true;
-        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) sawBodyBlock = true;
-        braceDepth++;
-      } else if (ch === "}" && braceDepth > 0) {
+      else if (ch === "{") braceDepth++;
+      else if (ch === "}" && braceDepth > 0) {
         braceDepth--;
         if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
           templateBraceDepths.pop();
           inTemplate = true;
-          i++;
-          continue;
         }
-        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && sawBodyBlock) {
-          justClosedTopBrace = true;
+      } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+        if (ch === "=" && next !== "=" && next !== ">" && line[i - 1] !== "!" && line[i - 1] !== "<" && line[i - 1] !== ">") {
+          sawEquals = true;
+        } else if (ch === ";") {
+          return lineIdx + 1;
         }
-      } else if (ch === ";" && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        return lineIdx + 1;
       }
       i++;
     }
-    if (!inBlockComment && !quote && !inTemplate && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-      const nextLine = lines[lineIdx + 1];
-      if (justClosedTopBrace && (!nextLine || !/^\s*\{/.test(nextLine))) return lineIdx + 1;
-      if (!isFunctionDecl && sawCallBody) {
-        const trimmedCode = line.slice(0, codeEnd).trimEnd();
-        const continuesLine = /(?:=>|[=,:<?]|&&|\|\|)$/.test(trimmedCode);
-        if (!continuesLine && (!nextLine || !/^\s*[.{,?;]/.test(nextLine))) return lineIdx + 1;
-      }
+
+    if (!isFunctionDecl && !inBlockComment && !quote && !inTemplate && sawEquals && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      const trimmedCode = line.slice(0, codeEnd).trimEnd();
+      const continuesLine = /(?:=>|[=,:(\[{.?&|<>+\-*/%!^])$/.test(trimmedCode);
+      const nextCode = nextCodeLine(lines, lineIdx + 1);
+      const nextContinues = nextCode !== null && /^\s*(?:\.|,|\?|:|&&|\|\||\?\?|=>|\+|-|\)|\]|\}|as\b|satisfies\b)/.test(nextCode);
+      if (!continuesLine && !nextContinues) return lineIdx + 1;
     }
   }
   return lines.length;
+}
+
+function nextCodeLine(lines: readonly string[], startIdx: number): string | null {
+  for (let i = startIdx; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed || trimmed.startsWith("//")) continue;
+    return trimmed;
+  }
+  return null;
 }
 
 type SegmentKind = "static" | "dynamic" | "catch-all" | "optional-catch-all";

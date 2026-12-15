@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
+import { Buffer } from "node:buffer";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { readBoundedFile } from "./bounded-read.ts";
@@ -8,7 +9,7 @@ import { openMemoryDatabase } from "./demo-app.ts";
 import { runDemo, type DemoResult } from "./demo.ts";
 import { discoverProjectSources } from "./discover.ts";
 import { runMcpServer } from "./mcp.ts";
-import { packHedateruOfp, parseHedateruOfp, type HedateruOfp } from "./ofp.ts";
+import { OFP_MAX_BYTES, packHedateruOfp, parseHedateruOfp, type HedateruOfp } from "./ofp.ts";
 import { DEFAULT_BUDGET_MS, HedateruOracleEngine, parseHttpOrigin } from "./oracle.ts";
 import { TOOL_VERSION, exitCodeOf, type ExitCode, type VerifyReport } from "./types.ts";
 
@@ -155,9 +156,13 @@ function feedback(args: readonly string[]): ExitCode {
     ["schema", "reproHash", "findings", "exitCode"].some((k) => Object.hasOwn(parsedJson, k));
   const packed = isCapsule ? parseHedateruOfp(text) : packHedateruOfp(parsedJson);
   if (!packed.ok) throw new UsageError(`Invalid ${isCapsule ? "ofp/1 capsule" : "report"}:\n  ${packed.errors.join("\n  ")}`);
-  // Emit compact JSON so feedback pack output stays within OFP_MAX_BYTES and always round-trips cleanly.
-  if (format === "json") process.stdout.write(`${JSON.stringify(packed.value)}\n`);
-  else process.stdout.write(`${prettyCapsule(packed.value)}\n`);
+  // Emit compact JSON and keep output <= OFP_MAX_BYTES so exact 4096-byte capsules round-trip cleanly.
+  if (format === "json") {
+    const jsonText = JSON.stringify(packed.value);
+    process.stdout.write(Buffer.byteLength(jsonText, "utf8") < OFP_MAX_BYTES ? `${jsonText}\n` : jsonText);
+  } else {
+    process.stdout.write(`${prettyCapsule(packed.value)}\n`);
+  }
   return 0;
 }
 
