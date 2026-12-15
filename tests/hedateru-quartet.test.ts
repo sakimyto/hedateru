@@ -1,0 +1,259 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createServer, type Server } from "node:http";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  HedateruOracleEngine,
+  canaryToken,
+  discoverProjectSources,
+  exitCodeOf,
+  findCanary,
+  resolveSourceHint,
+  startDemoApp,
+  type CanaryMatcher,
+  type DemoApp,
+  type VerifyReport,
+  type ViolationCode,
+} from "../src/index.ts";
+
+/** What the faulty app leaks, one line per (code, probe). The quartet must reproduce exactly this. */
+const EXPECTED: readonly [ViolationCode, string][] = [
+  ["CROSS_TENANT_READ_LEAK", "get-doc"], // service_role Server Action
+  ["CROSS_TENANT_READ_LEAK", "documents-join"], // ORM join without tenant filter
+  ["STORAGE_CROSS_TENANT_LEAK", "storage-object"],
+  ["UNAUTH_READ_LEAK", "storage-object"],
+  ["CROSS_TENANT_WRITE_LEAK", "document-update"],
+  ["CACHE_CROSS_TENANT_LEAK", "dashboard"],
+  ["CROSS_TENANT_READ_LEAK", "reports"], // trusts x-tenant-id
+];
+const expectedKeys = EXPECTED.map(([code, target]) => `${code}@${target}`).sort();
+const keysOf = (report: VerifyReport) => report.rootCauses.map((r) => `${r.code}@${r.target.id}`).sort();
+
+let app: DemoApp;
+beforeAll(async () => {
+  app = await startDemoApp("faulty");
+});
+afterAll(async () => {
+  await app.close();
+});
+
+describe("quartet: faulty -> still-broken -> repaired, and healthy", () => {
+  test("every leak class is caught, survives a cosmetic edit, and clears on repair", async () => {
+    const engine = new HedateruOracleEngine();
+    app.setMode("faulty");
+    const faulty = await engine.verify({ baseUrl: app.baseUrl, config: app.config() });
+    expect(faulty.partial).toBe(false);
+    expect(keysOf(faulty)).toEqual(expectedKeys);
+    expect(exitCodeOf(faulty)).toBe(1);
+    expect(faulty.delta).toBeUndefined();
+    const ids = faulty.rootCauses.map((r) => r.id).sort();
+
+    app.setMode("still-broken");
+    const broken = await engine.verify({ baseUrl: app.baseUrl, config: app.config() });
+    expect(broken.partial).toBe(false);
+    expect(keysOf(broken)).toEqual(expectedKeys);
+    expect([...broken.delta!.remaining].sort()).toEqual(ids);
+    expect(broken.delta!.fixed).toEqual([]);
+    expect(broken.delta!.newlyIntroduced).toEqual([]);
+
+    app.setMode("repaired");
+    const repaired = await engine.verify({ baseUrl: app.baseUrl, config: app.config() });
+    expect(repaired.partial).toBe(false);
+    expect(repaired.summary.errorCount).toBe(0);
+    expect([...repaired.delta!.fixed].sort()).toEqual(ids);
+    expect(repaired.delta!.remaining).toEqual([]);
+    expect(exitCodeOf(repaired)).toBe(0);
+  });
+
+  test("healthy app: zero findings, zero gaps (no false positives)", async () => {
+    const healthy = await startDemoApp("healthy");
+    try {
+      const report = await new HedateruOracleEngine().verify({ baseUrl: healthy.baseUrl, config: healthy.config() });
+      expect(report.rootCauses).toEqual([]);
+      expect(report.partial).toBe(false);
+      expect(report.summary.checksRun).toBe(14);
+      expect(exitCodeOf(report)).toBe(0);
+    } finally {
+      await healthy.close();
+    }
+  });
+
+  test("header spoofing is reported as the witness on a route that trusts x-tenant-id", async () => {
+    app.setMode("faulty");
+    const report = await new HedateruOracleEngine().verify({ baseUrl: app.baseUrl, config: app.config(["reports"]) });
+    expect(report.rootCauses).toHaveLength(1);
+    expect(report.rootCauses[0]!.witness.principal).toBe("attacker+spoof");
+    expect(report.rootCauses[0]!.witness.request.spoofedHeaders).toEqual(["x-tenant-id", "x-forwarded-user"]);
+  });
+
+  test("reports never carry credentials or response bodies", async () => {
+    app.setMode("faulty");
+    const config = app.config();
+    const text = JSON.stringify(await new HedateruOracleEngine().verify({ baseUrl: app.baseUrl, config }));
+    for (const p of Object.values(config.principals)) for (const v of Object.values(p.cookies)) expect(text).not.toContain(v);
+    expect(text).not.toContain("owner@victim.invalid"); // present in the leaking join response body
+  });
+});
+
+describe("calibration: a weakened oracle must fail the invariants", () => {
+  test("a shallow matcher misses leaks the real matcher finds", async () => {
+    // Only top-level JSON strings that equal the canary. Nested and text leaks slip through.
+    const shallow: CanaryMatcher = (canary, response) => {
+      try {
+        const body = JSON.parse(response.body) as Record<string, unknown>;
+        const key = Object.keys(body).find((k) => body[k] === canary);
+        return key ? { canary, location: "json", key: `$.${key}`, offset: 0 } : null;
+      } catch {
+        return null;
+      }
+    };
+    app.setMode("faulty");
+    const weak = await new HedateruOracleEngine({ matcher: shallow }).verify({ baseUrl: app.baseUrl, config: app.config() });
+    expect(keysOf(weak)).not.toEqual(expectedKeys);
+    expect(exitCodeOf(weak)).not.toBe(1);
+  });
+
+  test("a blind matcher cannot report clean: the positive control turns it into exit 3", async () => {
+    app.setMode("faulty");
+    const blind = await new HedateruOracleEngine({ matcher: () => null }).verify({ baseUrl: app.baseUrl, config: app.config() });
+    expect(blind.rootCauses).toEqual([]);
+    expect(blind.partial).toBe(true);
+    expect(exitCodeOf(blind)).toBe(3);
+  });
+
+  test("the matcher locates nested JSON, text and header leaks", () => {
+    const c = canaryToken("seed", "tenant_a", "t");
+    expect(canaryToken("seed", "tenant_a", "t")).toBe(c);
+    expect(c).toMatch(/^hdtr_canary_tenanta_[0-9a-f]{16}$/);
+    expect(findCanary(c, { body: JSON.stringify({ a: [{ b: `x${c}` }] }), headers: {} })).toEqual({ canary: c, location: "json", key: "$.a[0].b", offset: 1 });
+    expect(findCanary(c, { body: `plain ${c}`, headers: {} })).toEqual({ canary: c, location: "text", key: "body", offset: 6 });
+    expect(findCanary(c, { body: "{}", headers: { "X-Debug": c } })?.location).toBe("header");
+    expect(findCanary(c, { body: JSON.stringify({ a: "hdtr_canary_tenanta_0000" }), headers: {} })).toBeNull();
+  });
+});
+
+describe("honest incomplete: timeouts and unreachable servers", () => {
+  let hanging: Server;
+  let hangingUrl: string;
+  beforeAll(async () => {
+    hanging = createServer(() => undefined); // accepts, never answers
+    hanging.listen(0, "127.0.0.1");
+    await once(hanging, "listening");
+    hangingUrl = `http://127.0.0.1:${(hanging.address() as { port: number }).port}`;
+  });
+  afterAll(() => {
+    hanging.closeAllConnections();
+    hanging.close();
+  });
+
+  test("a timed-out run is partial, exits 3, and never moves prior findings into fixed", async () => {
+    const engine = new HedateruOracleEngine();
+    app.setMode("faulty");
+    const faulty = await engine.verify({ baseUrl: app.baseUrl, config: app.config() });
+    const ids = faulty.rootCauses.map((r) => r.id).sort();
+    expect(ids).toHaveLength(EXPECTED.length);
+
+    const timedOut = await engine.verify({ baseUrl: hangingUrl, config: app.config(), budgetMs: 150 });
+    expect(timedOut.partial).toBe(true);
+    expect(timedOut.summary.errorCount).toBe(0);
+    expect(timedOut.incomplete.every((g) => g.reason === "timeout after 150ms")).toBe(true);
+    expect(exitCodeOf(timedOut)).toBe(3);
+    expect(timedOut.delta!.fixed).toEqual([]);
+    expect([...timedOut.delta!.remaining].sort()).toEqual(ids);
+
+    app.setMode("repaired");
+    const repaired = await engine.verify({ baseUrl: app.baseUrl, config: app.config() });
+    expect([...repaired.delta!.fixed].sort()).toEqual(ids);
+  });
+
+  test("an unreachable server is partial with exit 3", async () => {
+    const gone = createServer();
+    gone.listen(0, "127.0.0.1");
+    await once(gone, "listening");
+    const url = `http://127.0.0.1:${(gone.address() as { port: number }).port}`;
+    gone.close();
+    await once(gone, "close");
+    const report = await new HedateruOracleEngine().verify({ baseUrl: url, config: app.config(["get-doc"]), budgetMs: 500 });
+    expect(report.partial).toBe(true);
+    expect(report.incomplete[0]).toEqual({ targetId: "get-doc", variant: "victim-seed", reason: "network error" });
+    expect(exitCodeOf(report)).toBe(3);
+  });
+
+  test("a confirmed leak outranks partial: exit 1", () => {
+    const report = { summary: { errorCount: 1, incompleteCount: 2, checksRun: 3 }, partial: true } as VerifyReport;
+    expect(exitCodeOf(report)).toBe(1);
+  });
+});
+
+describe("discoverProjectSources", () => {
+  let root: string;
+  const write = (rel: string, text: string) => {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), text);
+  };
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "hedateru-src-"));
+    write(
+      "app/documents/actions.ts",
+      [
+        '"use server";',
+        'import { createAdminClient } from "@/lib/supabase/admin";',
+        "",
+        "export async function getDoc(id: string) {",
+        "  const supabase = createAdminClient();",
+        '  return supabase.from("documents").select("*").eq("id", id).single();',
+        "}",
+      ].join("\n"),
+    );
+    write(
+      "app/api/documents/[id]/route.ts",
+      [
+        'import { db } from "@/lib/db";',
+        "",
+        "export async function GET(_req: Request, ctx: { params: { id: string } }) {",
+        '  const row = await db.query("SELECT * FROM documents WHERE id = $1", [ctx.params.id]);',
+        "  return Response.json(row);",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      "app/api/(admin)/reports/route.ts",
+      'export async function GET(req: Request) {\n  const tenantId = await sessionTenant(req);\n  return Response.json(await db.query("SELECT * FROM reports WHERE tenant_id = $1", [tenantId]));\n}\n',
+    );
+    write("app/page.tsx", "export default function Page() { return null; }\n");
+    write("node_modules/x/route.ts", '"use server";\nexport const x = "service_role";\n');
+  });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  test("finds route handlers and Server Actions with exact file:line hints", () => {
+    const sources = discoverProjectSources(root);
+    expect(sources.map((s) => [s.file, s.kind, s.routePath])).toEqual([
+      ["app/api/(admin)/reports/route.ts", "route-handler", "/api/reports"],
+      ["app/api/documents/[id]/route.ts", "route-handler", "/api/documents/[id]"],
+      ["app/documents/actions.ts", "server-action", null],
+    ]);
+    const action = sources.find((s) => s.kind === "server-action")!;
+    expect(action.hints.map((h) => h.sourceHint)).toEqual([
+      "app/documents/actions.ts:2",
+      "app/documents/actions.ts:5",
+      "app/documents/actions.ts:6",
+    ]);
+    expect(action.hints.map((h) => h.kind)).toEqual(["admin-client", "admin-client", "missing-tenant-filter"]);
+    expect(sources[0]!.hints).toEqual([]); // tenant-scoped route
+    expect(resolveSourceHint(sources, { id: "get-doc", method: "POST", path: "/api/actions/get-doc" })).toBe("app/documents/actions.ts:5");
+    expect(resolveSourceHint(sources, { id: "doc", method: "GET", path: "/api/documents/{resourceId}" })).toBe("app/api/documents/[id]/route.ts:4");
+    expect(resolveSourceHint(sources, { id: "none", method: "GET", path: "/api/unknown" })).toBeNull();
+  });
+
+  test("verify attaches the hint to the live finding", async () => {
+    app.setMode("faulty");
+    const report = await new HedateruOracleEngine().verify({
+      baseUrl: app.baseUrl,
+      config: app.config(["get-doc"]),
+      sources: discoverProjectSources(root),
+    });
+    expect(report.rootCauses[0]!.sourceHint).toBe("app/documents/actions.ts:5");
+  });
+});

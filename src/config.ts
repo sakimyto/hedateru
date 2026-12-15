@@ -39,7 +39,8 @@ export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
     const where = `principals.${role}`;
     if (v === undefined && role === "anon") return { id: "anon", role, tenantId: null, headers: {}, cookies: {} };
     if (!isObj(v)) return err(`${where}: expected an object`);
-    keys(v, where, ["id", "tenantId", "headers", "cookies"]);
+    keys(v, where, ["id", "role", "tenantId", "headers", "cookies"]);
+    if (v.role !== undefined && v.role !== role) err(`${where}.role: must be "${role}"`);
     const id = role === "anon" && v.id === undefined ? "anon" : str(v.id, `${where}.id`);
     const tenantId = role === "anon" ? (v.tenantId === undefined || v.tenantId === null ? null : err(`${where}.tenantId: must be null`)) : str(v.tenantId, `${where}.tenantId`);
     const headers = record(v.headers, `${where}.headers`);
