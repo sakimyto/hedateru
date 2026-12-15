@@ -3,6 +3,30 @@
   "version": "0.1.0",
   "license": "MIT",
   "description": "Zero-test real-runtime AuthZ, RLS & multi-tenant cross-tenant leak oracle (CLI & MCP).",
+  "author": "sakimyto",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sakimyto/hedateru.git"
+  },
+  "homepage": "https://github.com/sakimyto/hedateru#readme",
+  "bugs": {
+    "url": "https://github.com/sakimyto/hedateru/issues"
+  },
+  "keywords": [
+    "authz",
+    "rls",
+    "multi-tenant",
+    "security",
+    "oracle",
+    "nextjs",
+    "supabase",
+    "mcp",
+    "cli",
+    "zero-test"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "engines": {
@@ -11,7 +35,8 @@
   "files": [
     "dist",
     "skills",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "bin": {
     "hedateru": "./dist/cli.js"
@@ -20,7 +45,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "build": "bun run scripts/build.ts",
