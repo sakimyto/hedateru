@@ -72,25 +72,31 @@ export function computeHedateruReproHash(capsule: Omit<HedateruOfp, "reproHash">
   return createHash("sha256").update(canonical(rest)).digest("hex");
 }
 
+/**
+ * Parse an ofp/1 capsule. Raw text is capped at OFP_MAX_BYTES before JSON.parse and must be
+ * canonical (no duplicate keys, no escape sequences), so what was checked is what was sent.
+ */
 export function parseHedateruOfp(raw: unknown): Parsed<HedateruOfp> {
   let value = raw;
-  const text = typeof raw === "string" ? raw : JSON.stringify(raw ?? null);
-  if (Buffer.byteLength(text, "utf8") > OFP_MAX_BYTES) return { ok: false, errors: [`capsule exceeds ${OFP_MAX_BYTES} bytes`] };
   if (typeof raw === "string") {
+    if (Buffer.byteLength(raw, "utf8") > OFP_MAX_BYTES) return { ok: false, errors: [`capsule exceeds ${OFP_MAX_BYTES} bytes`] };
     try {
       value = JSON.parse(raw);
     } catch {
       return { ok: false, errors: ["capsule is not valid JSON"] };
     }
+    if (JSON.stringify(value) !== stripInsignificantWhitespace(raw)) return { ok: false, errors: ["capsule is not canonical JSON (duplicate keys or escape sequences)"] };
+  } else if (Buffer.byteLength(JSON.stringify(raw ?? null), "utf8") > OFP_MAX_BYTES) {
+    return { ok: false, errors: [`capsule exceeds ${OFP_MAX_BYTES} bytes`] };
   }
   const errors: string[] = [];
-  scan(value, "$", errors);
+  scan(value, errors);
   if (errors.length) return { ok: false, errors };
 
   const obj = value as Record<string, unknown>;
   const exact = (v: unknown, where: string, allowed: readonly string[]) => {
     if (!v || typeof v !== "object" || Array.isArray(v)) return errors.push(`${where}: expected an object`), false;
-    for (const k of Object.keys(v)) if (!allowed.includes(k)) errors.push(`${where}: unknown key "${k}"`);
+    if (Object.keys(v).some((k) => !allowed.includes(k))) errors.push(`${where}: unknown key`);
     for (const k of allowed) if (!(k in v)) errors.push(`${where}: missing "${k}"`);
     return true;
   };
@@ -132,26 +138,65 @@ export function parseHedateruOfp(raw: unknown): Parsed<HedateruOfp> {
   return { ok: true, value: capsule };
 }
 
-function scan(value: unknown, where: string, errors: string[]): void {
-  const check = (s: string, at: string) => {
-    for (const [reason, pattern] of FORBIDDEN) if (pattern.test(s)) errors.push(`${at}: contains a ${reason}`);
-  };
-  if (typeof value === "string") return check(value, where);
-  if (Array.isArray(value)) return value.forEach((v, i) => scan(v, `${where}[${i}]`, errors));
-  if (value && typeof value === "object") {
-    for (const [k, v] of Object.entries(value)) {
-      check(k, `${where} key`);
-      scan(v, `${where}.${k}`, errors);
-    }
+/** JSON text without whitespace between tokens. Strings, and any escape inside them, stay byte for byte. */
+function stripInsignificantWhitespace(raw: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (inString) {
+      out += c;
+      if (c === "\\") out += raw[++i] ?? "";
+      else if (c === '"') inString = false;
+    } else if (c === '"') {
+      inString = true;
+      out += c;
+    } else if (c !== " " && c !== "\t" && c !== "\n" && c !== "\r") out += c;
   }
+  return out;
 }
 
-/** Pack a verify report into a capsule. Paths, ids, hints and witnesses never leave. */
-export function packHedateruOfp(report: unknown): Parsed<HedateruOfp> {
-  const r = report as VerifyReport;
-  if (!r || typeof r !== "object" || r.tool !== TOOL_NAME || !r.summary || !Array.isArray(r.rootCauses)) {
-    return { ok: false, errors: ["input is not a hedateru verify report"] };
+/** Reports each forbidden kind of content once, by reason only: an untrusted key or value never reaches the error. */
+function scan(value: unknown, errors: string[]): void {
+  const reasons = new Set<string>();
+  const visit = (v: unknown) => {
+    if (typeof v === "string") {
+      for (const [reason, pattern] of FORBIDDEN) if (pattern.test(v)) reasons.add(reason);
+    } else if (Array.isArray(v)) v.forEach(visit);
+    else if (v && typeof v === "object") {
+      for (const [k, child] of Object.entries(v)) {
+        visit(k);
+        visit(child);
+      }
+    }
+  };
+  visit(value);
+  for (const reason of reasons) errors.push(`capsule contains a ${reason}`);
+}
+
+/** Structural and internal consistency of a verify report: counts must agree with the lists they count. */
+function reportErrors(report: unknown): string[] {
+  const r = report as Partial<VerifyReport> | null;
+  if (!r || typeof r !== "object" || r.tool !== TOOL_NAME || r.version !== TOOL_VERSION) return ["input is not a hedateru verify report"];
+  const s = r.summary;
+  if (!s || typeof s !== "object" || !Array.isArray(r.rootCauses) || !Array.isArray(r.incomplete) || typeof r.partial !== "boolean") {
+    return ["input is not a hedateru verify report"];
   }
+  const errors: string[] = [];
+  const counts = [s.errorCount, s.incompleteCount, s.checksRun];
+  if (!counts.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)) errors.push("report: summary counts must be non-negative integers");
+  if (s.errorCount !== r.rootCauses.length) errors.push("report: summary.errorCount does not match rootCauses");
+  if (s.incompleteCount !== r.incomplete.length) errors.push("report: summary.incompleteCount does not match incomplete");
+  if (r.partial !== r.incomplete.length > 0) errors.push("report: partial does not match incomplete");
+  if ((s.checksRun as number) < r.rootCauses.length) errors.push("report: summary.checksRun is below errorCount");
+  return errors;
+}
+
+/** Pack a verify report into a capsule. Paths, ids, hints and witnesses never leave. Contradictory reports are refused. */
+export function packHedateruOfp(report: unknown): Parsed<HedateruOfp> {
+  const invalid = reportErrors(report);
+  if (invalid.length) return { ok: false, errors: invalid };
+  const r = report as VerifyReport;
   const seen = new Set<string>();
   const findings: HedateruOfpFinding[] = [];
   for (const cause of r.rootCauses as readonly Partial<RootCause>[]) {
@@ -171,7 +216,7 @@ export function packHedateruOfp(report: unknown): Parsed<HedateruOfp> {
     tool: TOOL_NAME,
     version: TOOL_VERSION,
     exitCode: exitCodeOf(r),
-    partial: r.partial === true,
+    partial: r.partial,
     summary: { errorCount: r.summary.errorCount, incompleteCount: r.summary.incompleteCount, checksRun: r.summary.checksRun },
     findings,
   } as const;

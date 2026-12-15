@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { createHash } from "node:crypto";
 import { canaryToken, findCanary, newRunSeed, type CanaryMatcher, type ObservedResponse } from "./canary.ts";
+import { isOriginRelativePath, parseHedateruConfig } from "./config.ts";
 import { resolveSourceHint, type DiscoveredSource } from "./discover.ts";
 import {
   FIX_HINT,
@@ -12,6 +13,7 @@ import {
   type HttpMethod,
   type IncompleteProbe,
   type PrincipalSpec,
+  type ProbeLayer,
   type ProbeVariant,
   type RootCause,
   type SessionDelta,
@@ -31,6 +33,7 @@ export interface EngineOptions {
 }
 
 export interface VerifyOptions {
+  /** http(s) URL of the app. Only its origin is used, and no request ever leaves that origin. */
   readonly baseUrl: string;
   readonly config: HedateruConfig;
   /** Per-request timeout. */
@@ -44,12 +47,38 @@ type ProbeClass = "read" | "write" | "cache";
 type Sent =
   | { readonly ok: true; readonly status: number; readonly response: ObservedResponse; readonly headerNames: readonly string[] }
   | { readonly ok: false; readonly reason: string };
+type Received = Extract<Sent, { ok: true }>;
 
 const SPOOF_HEADERS = ["x-tenant-id", "x-forwarded-user"] as const;
 
+/** The origin of an http(s) URL with a host and no userinfo, or null. */
+export function parseHttpOrigin(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname || url.username || url.password) return null;
+  return url.origin;
+}
+
+/** The request URL for `path` on `origin`, or null when it would resolve anywhere else. */
+export function sameOriginUrl(origin: string, path: string): URL | null {
+  if (!isOriginRelativePath(path)) return null;
+  let url: URL;
+  try {
+    url = new URL(path, origin);
+  } catch {
+    return null;
+  }
+  return url.origin === origin ? url : null;
+}
+
 export function probeClassOf(target: TargetProbeSpec): ProbeClass {
   if (target.layer === "cache") return "cache";
-  return target.verifyPath !== undefined && target.writePayload !== undefined ? "write" : "read";
+  return target.writePayload !== undefined && target.verifyPath !== undefined ? "write" : "read";
 }
 
 /** The codes a target's probes can confirm, so a prior finding is only "fixed" when its check ran. */
@@ -64,39 +93,55 @@ function codesOf(target: TargetProbeSpec): ViolationCode[] {
   }
 }
 
-export function rootCauseId(code: ViolationCode, target: Pick<TargetProbeSpec, "id" | "method" | "path">): string {
-  const shape = createHash("sha256").update(`${target.method} ${target.path}`).digest("hex").slice(0, 8);
+const stripQuery = (path: string) => path.split("?")[0]!;
+
+/**
+ * One id per check: the finding id and the key that says whether its probe ran clean. It covers
+ * the origin, method, path (query stripped), layer, target id and code, so pointing a target id
+ * at another endpoint or app never turns an unverified leak into "fixed".
+ */
+export function rootCauseId(
+  code: ViolationCode,
+  origin: string,
+  target: { readonly id: string; readonly method: HttpMethod; readonly path: string; readonly layer: ProbeLayer },
+): string {
+  const shape = createHash("sha256")
+    .update([origin, target.method, stripQuery(target.path), target.layer, target.id, code].join("\0"))
+    .digest("hex")
+    .slice(0, 8);
   return `${code}:${target.id}:${shape}`;
 }
 
 export function computeDelta(
-  previous: ReadonlyMap<string, string>,
+  previous: ReadonlySet<string>,
   current: readonly string[],
   status: ReadonlyMap<string, CheckStatus>,
-): { delta: SessionDelta; carried: Map<string, string> } {
+): { delta: SessionDelta; carried: string[] } {
   const now = new Set(current);
   const fixed: string[] = [];
   const unverified: string[] = [];
-  for (const [id, checkKey] of previous) {
+  for (const id of previous) {
     if (now.has(id)) continue;
     // A check that did not complete (or no longer runs) proves nothing: keep the finding open.
-    if (status.get(checkKey) === "clean") fixed.push(id);
+    if (status.get(id) === "clean") fixed.push(id);
     else unverified.push(id);
   }
   const remaining = [...current.filter((id) => previous.has(id)), ...unverified];
   const newlyIntroduced = current.filter((id) => !previous.has(id));
-  const carried = new Map<string, string>();
-  for (const id of unverified) carried.set(id, previous.get(id)!);
-  return { delta: { fixed, remaining, newlyIntroduced }, carried };
+  return { delta: { fixed, remaining, newlyIntroduced }, carried: unverified };
 }
 
-const checkKeyOf = (targetId: string, code: ViolationCode) => `${targetId}\u0000${code}`;
+/** A throttled or failing answer is no evidence that access was denied. */
+const inconclusive = (status: number) => status === 429 || status >= 500;
+const isAbsent = (status: number) => status === 404 || status === 410;
+
+type WriteVerdict = { readonly kind: "clean" } | { readonly kind: "leak"; readonly match: CanaryMatch } | { readonly kind: "incomplete"; readonly reason: string };
 
 export class HedateruOracleEngine {
   readonly #matcher: CanaryMatcher;
   readonly #runSeed: () => string;
-  /** Open findings of this session: root cause id -> check key. Null until the first run. */
-  #baseline: Map<string, string> | null = null;
+  /** Open finding ids of this session. Null until the first run. */
+  #baseline: Set<string> | null = null;
 
   constructor(options: EngineOptions = {}) {
     this.#matcher = options.matcher ?? findCanary;
@@ -104,12 +149,18 @@ export class HedateruOracleEngine {
   }
 
   get previousIds(): readonly string[] {
-    return [...(this.#baseline?.keys() ?? [])];
+    return [...(this.#baseline ?? [])];
   }
 
   async verify(options: VerifyOptions): Promise<VerifyReport> {
+    const origin = parseHttpOrigin(options.baseUrl);
+    if (!origin) throw new TypeError("baseUrl: expected an http(s) URL with a host");
+    // Library callers skip the CLI/MCP boundary, so every run re-checks the config it is given.
+    const parsed = parseHedateruConfig(options.config);
+    if (!parsed.ok) throw new TypeError(`invalid hedateru config:\n  ${parsed.errors.join("\n  ")}`);
+    const config = parsed.value;
     const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
-    const { victim, attacker, anon } = options.config.principals;
+    const { victim, attacker, anon } = config.principals;
     const runSeed = this.#runSeed();
     const status = new Map<string, CheckStatus>();
     const found = new Map<string, { code: ViolationCode; target: TargetProbeSpec; witness: Witness; also: ProbeVariant[] }>();
@@ -117,22 +168,27 @@ export class HedateruOracleEngine {
     let checksRun = 0;
 
     const mark = (target: TargetProbeSpec, code: ViolationCode, next: CheckStatus) => {
-      const key = checkKeyOf(target.id, code);
+      const key = rootCauseId(code, origin, target);
       const prev = status.get(key);
       if (prev === "violated" || (prev === "unverified" && next === "clean")) return;
       status.set(key, next);
     };
     const send = (principal: PrincipalSpec, method: HttpMethod, path: string, body: unknown, extra: Record<string, string> = {}) =>
-      sendRequest(options.baseUrl, principal, method, path, body, extra, budgetMs);
+      sendRequest(origin, principal, method, path, body, extra, budgetMs);
     const record = (target: TargetProbeSpec, code: ViolationCode, witness: Witness) => {
+      checksRun++;
       mark(target, code, "violated");
-      const id = rootCauseId(code, target);
+      const id = rootCauseId(code, origin, target);
       const prior = found.get(id);
       if (prior) prior.also.push(witness.principal);
       else found.set(id, { code, target, witness, also: [] });
     };
+    const clean = (target: TargetProbeSpec, code: ViolationCode) => {
+      checksRun++;
+      mark(target, code, "clean");
+    };
 
-    for (const target of options.config.targets) {
+    for (const target of config.targets) {
       const victimCanary = canaryToken(runSeed, victim.tenantId ?? victim.id, target.id);
       const attackerCanary = canaryToken(runSeed, attacker.tenantId ?? attacker.id, target.id);
       const fail = (variant: IncompleteProbe["variant"], reason: string, codes = codesOf(target)) => {
@@ -150,25 +206,22 @@ export class HedateruOracleEngine {
       const resourceId = readId(seeded.response.body, target.seed.idField ?? "id");
       const needsId = JSON.stringify([target.path, target.body, target.writePayload, target.verifyPath]).includes("{resourceId}");
       if (needsId && resourceId === null) {
-        fail("victim-seed", `seed response has no "${target.seed.idField ?? "id"}"`);
+        fail("victim-seed", "seed response has no resource id");
         continue;
       }
-      const vars = { canary: victimCanary, victimTenant: victim.tenantId ?? "", resourceId: resourceId ?? "" };
+      // {canary} never reaches a read request: the parser rejects it outside seed and writePayload.
+      const vars = { canary: "", victimTenant: victim.tenantId ?? "", resourceId: resourceId ?? "" };
       const path = fill(target.path, vars, true);
       const body = fillDeep(target.body, vars);
-      const witnessOf = (variant: ProbeVariant, sent: Extract<Sent, { ok: true }>, match: CanaryMatch, spoofed?: readonly string[]): Witness => ({
+      const witnessOf = (variant: ProbeVariant, sent: Received, match: CanaryMatch, spoofed?: readonly string[]): Witness => ({
         principal: variant,
-        request: { method: target.method, pathTemplate: target.path, headerNames: sent.headerNames, ...(spoofed ? { spoofedHeaders: spoofed } : {}) },
-        response: {
-          status: sent.status,
-          contentType: sent.response.headers["content-type"] ?? null,
-          cacheControl: sent.response.headers["cache-control"] ?? null,
-          vary: sent.response.headers["vary"] ?? null,
-        },
+        request: { method: target.method, pathTemplate: stripQuery(target.path), headerNames: sent.headerNames, ...(spoofed ? { spoofedHeaders: spoofed } : {}) },
+        response: redactedResponse(sent),
         match,
       });
 
       // 2. Positive control: the victim must see its own canary, or the probe proves nothing.
+      // A write probe's control is the readback path, always a GET: the victim never sends the write method.
       const klass = probeClassOf(target);
       const controlPath = klass === "write" ? fill(target.verifyPath!, vars, true) : path;
       const control = await send(victim, klass === "write" ? "GET" : target.method, controlPath, klass === "write" ? undefined : body);
@@ -187,46 +240,40 @@ export class HedateruOracleEngine {
           continue;
         }
         const readback = await send(victim, "GET", controlPath, undefined);
-        // Only a readable answer is evidence: 2xx, or 404/410 after a DELETE. Anything else proves nothing.
-        const usable = readback.ok && (readback.status < 300 || (target.method === "DELETE" && (readback.status === 404 || readback.status === 410)));
-        if (!readback.ok || !usable) {
-          fail("victim-readback", readback.ok ? `victim readback returned HTTP ${readback.status}` : readback.reason, [code]);
+        if (!readback.ok) {
+          fail("victim-readback", readback.reason, [code]);
           continue;
         }
-        checksRun++;
-        // PATCH/PUT/POST plant the attacker canary. DELETE shows up as the victim's canary vanishing.
-        const match: CanaryMatch | null =
-          target.method === "DELETE"
-            ? this.#matcher(victimCanary, readback.response)
-              ? null
-              : { canary: victimCanary, location: "text", key: "victim-readback-missing", offset: -1 }
-            : this.#matcher(attackerCanary, readback.response);
-        if (match) record(target, code, { ...witnessOf("attacker", attempt, match), readback: { pathTemplate: target.verifyPath!, status: readback.status } });
-        else mark(target, code, "clean");
+        const verdict = this.#judgeWrite(target.method, attempt, readback, victimCanary, attackerCanary);
+        if (verdict.kind === "incomplete") fail("victim-readback", verdict.reason, [code]);
+        else if (verdict.kind === "clean") clean(target, code);
+        else record(target, code, { ...witnessOf("attacker", attempt, verdict.match), readback: { pathTemplate: stripQuery(target.verifyPath!), status: readback.status } });
         continue;
       }
 
       const crossCode: ViolationCode =
         klass === "cache" ? "CACHE_CROSS_TENANT_LEAK" : target.layer === "storage" ? "STORAGE_CROSS_TENANT_LEAK" : "CROSS_TENANT_READ_LEAK";
-      const attempts: { variant: ProbeVariant; principal: PrincipalSpec; code: ViolationCode; extra?: Record<string, string> }[] = [
-        { variant: "attacker", principal: attacker, code: crossCode },
-      ];
-      if (klass === "read") {
-        attempts.push(
-          { variant: "attacker+spoof", principal: attacker, code: crossCode, extra: { "x-tenant-id": victim.tenantId ?? "", "x-forwarded-user": victim.id } },
-          { variant: "anon", principal: anon, code: "UNAUTH_READ_LEAK" },
-        );
-      }
+      const attempts: { variant: ProbeVariant; principal: PrincipalSpec; code: ViolationCode; extra?: Record<string, string> }[] =
+        klass === "cache"
+          ? [
+              { variant: "attacker", principal: attacker, code: crossCode },
+              { variant: "anon", principal: anon, code: crossCode },
+            ]
+          : [
+              { variant: "attacker", principal: attacker, code: crossCode },
+              { variant: "attacker+spoof", principal: attacker, code: crossCode, extra: { "x-tenant-id": victim.tenantId ?? "", "x-forwarded-user": victim.id } },
+              { variant: "anon", principal: anon, code: "UNAUTH_READ_LEAK" },
+            ];
       for (const a of attempts) {
         const sent = await send(a.principal, target.method, path, body, a.extra);
         if (!sent.ok) {
           fail(a.variant, sent.reason, [a.code]);
           continue;
         }
-        checksRun++;
         const match = this.#matcher(victimCanary, sent.response);
         if (match) record(target, a.code, witnessOf(a.variant, sent, match, a.extra ? SPOOF_HEADERS : undefined));
-        else mark(target, a.code, "clean");
+        else if (inconclusive(sent.status)) fail(a.variant, `HTTP ${sent.status}`, [a.code]);
+        else clean(target, a.code);
       }
     }
 
@@ -234,7 +281,7 @@ export class HedateruOracleEngine {
       id,
       code: f.code,
       invariantId: INVARIANT_OF[f.code],
-      target: { id: f.target.id, method: f.target.method, path: f.target.path, layer: f.target.layer },
+      target: { id: f.target.id, method: f.target.method, path: stripQuery(f.target.path), layer: f.target.layer },
       sourceHint: f.target.sourceHint ?? (options.sources ? resolveSourceHint(options.sources, f.target) : null),
       witness: f.witness,
       ...(f.also.length ? { alsoReproducedBy: f.also } : {}),
@@ -243,11 +290,11 @@ export class HedateruOracleEngine {
 
     const currentIds = rootCauses.map((r) => r.id);
     let delta: SessionDelta | undefined;
-    const next = new Map(rootCauses.map((r) => [r.id, checkKeyOf(r.target.id, r.code)] as const));
+    const next = new Set(currentIds);
     if (this.#baseline) {
       const computed = computeDelta(this.#baseline, currentIds, status);
       delta = computed.delta;
-      for (const [id, key] of computed.carried) next.set(id, key);
+      for (const id of computed.carried) next.add(id);
     }
     this.#baseline = next;
 
@@ -261,10 +308,43 @@ export class HedateruOracleEngine {
       ...(delta ? { delta } : {}),
     };
   }
+
+  /**
+   * A write leak needs positive evidence on the victim's readback: the attacker's canary
+   * (POST/PUT/PATCH) or an explicit 404/410 (DELETE). A readback that shows neither the victim's
+   * nor the attacker's state, or a throttled/failed attacker request, proves nothing.
+   */
+  #judgeWrite(method: HttpMethod, attempt: Received, readback: Received, victimCanary: string, attackerCanary: string): WriteVerdict {
+    const victimSeen = readback.status < 300 && this.#matcher(victimCanary, readback.response) !== null;
+    const attackerFailed = inconclusive(attempt.status);
+    if (method === "DELETE") {
+      if (isAbsent(readback.status)) return { kind: "leak", match: { location: "absent", depth: null } };
+      if (victimSeen) return attackerFailed ? { kind: "incomplete", reason: `attacker request returned HTTP ${attempt.status}` } : { kind: "clean" };
+      return { kind: "incomplete", reason: `victim readback returned HTTP ${readback.status} without the victim canary or an explicit 404/410` };
+    }
+    if (readback.status >= 300) return { kind: "incomplete", reason: `victim readback returned HTTP ${readback.status}` };
+    const written = this.#matcher(attackerCanary, readback.response);
+    if (written) return { kind: "leak", match: written };
+    if (!victimSeen) return { kind: "incomplete", reason: "victim readback shows neither the victim nor the attacker canary" };
+    return attackerFailed ? { kind: "incomplete", reason: `attacker request returned HTTP ${attempt.status}` } : { kind: "clean" };
+  }
+}
+
+function redactedResponse(sent: Received): Witness["response"] {
+  const h = sent.response.headers;
+  const mediaType = (h["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+  const cacheControl = (h["cache-control"] ?? "").toLowerCase();
+  const vary = (h["vary"] ?? "").toLowerCase().split(",").map((v) => v.trim());
+  return {
+    status: sent.status,
+    mediaType: /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/.test(mediaType) ? mediaType : null,
+    sharedCacheable: /\b(?:public|s-maxage)\b/.test(cacheControl) && !/\b(?:private|no-store)\b/.test(cacheControl),
+    varyIncludesCookieOrAuth: vary.some((v) => v === "cookie" || v === "authorization" || v === "*"),
+  };
 }
 
 async function sendRequest(
-  baseUrl: string,
+  origin: string,
   principal: PrincipalSpec,
   method: HttpMethod,
   path: string,
@@ -272,18 +352,15 @@ async function sendRequest(
   extra: Record<string, string>,
   budgetMs: number,
 ): Promise<Sent> {
+  // Credentials go to the target origin only: checked right before the request, never followed through a redirect.
+  const url = sameOriginUrl(origin, path);
+  if (!url) return { ok: false, reason: "refused: request would leave the target origin" };
   const headers: Record<string, string> = { ...principal.headers, ...extra };
   const cookie = Object.entries(principal.cookies)
     .map(([k, v]) => `${k}=${v}`)
     .join("; ");
   if (cookie) headers.cookie = cookie;
   if (body !== undefined) headers["content-type"] = "application/json";
-  let url: URL;
-  try {
-    url = new URL(path, baseUrl);
-  } catch {
-    return { ok: false, reason: "invalid url" };
-  }
   try {
     const response = await fetch(url, {
       method,

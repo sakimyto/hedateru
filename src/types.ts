@@ -64,8 +64,10 @@ export interface SeedSpec {
 }
 
 /**
- * One endpoint to probe. `path`, `body`, `writePayload` and `verifyPath` accept the
- * templates {resourceId}, {canary} and {victimTenant}.
+ * One endpoint to probe. `path`, `body`, `writePayload` and `verifyPath` accept the templates
+ * {resourceId} and {victimTenant}. {canary} is allowed only in `seed.path`, `seed.body` and
+ * `writePayload`, so a reflected request can never pass for a leak.
+ * DELETE is always a write probe: it needs `writePayload` and `verifyPath`.
  */
 export interface TargetProbeSpec {
   readonly id: string;
@@ -92,20 +94,24 @@ export interface HedateruConfig {
 
 export type ProbeVariant = "attacker" | "attacker+spoof" | "anon";
 
+/** Where a canary matched, stated structurally: never a key, header name or value from the response. */
+export type MatchLocation = "json-value" | "json-key" | "text" | "header" | "absent";
+/** The role of a matching response header, never its name or value. */
+export type HeaderRole = "set-cookie" | "auth" | "location" | "other";
+
 export interface CanaryMatch {
-  readonly canary: string;
-  readonly location: "json" | "text" | "header";
-  /** JSON path ($.a[0].b), header name, or "body". */
-  readonly key: string;
-  /** Offset of the canary inside the matched string. */
-  readonly offset: number;
+  readonly location: MatchLocation;
+  /** JSON nesting depth of the match (root = 0); null outside JSON. */
+  readonly depth: number | null;
+  readonly headerRole?: HeaderRole;
 }
 
-/** Redacted proof: no credential values, no response body. */
+/** Redacted proof: no credential values, no response body, no raw response header text, no query strings. */
 export interface Witness {
   readonly principal: ProbeVariant;
   readonly request: {
     readonly method: HttpMethod;
+    /** Path template with the query string removed. */
     readonly pathTemplate: string;
     /** Header names only. Values are never recorded. */
     readonly headerNames: readonly string[];
@@ -113,12 +119,14 @@ export interface Witness {
   };
   readonly response: {
     readonly status: number;
-    readonly contentType: string | null;
-    readonly cacheControl: string | null;
-    readonly vary: string | null;
+    /** `type/subtype` only, parameters dropped; null when absent or malformed. */
+    readonly mediaType: string | null;
+    /** Cache-Control allows a shared cache to store the response (public or s-maxage, not private/no-store). */
+    readonly sharedCacheable: boolean;
+    readonly varyIncludesCookieOrAuth: boolean;
   };
   readonly match: CanaryMatch;
-  /** Set on write probes: the victim readback that showed the attacker's canary. */
+  /** Set on write probes: the victim readback that showed the attacker's write. */
   readonly readback?: { readonly pathTemplate: string; readonly status: number };
 }
 
@@ -126,6 +134,7 @@ export interface RootCause {
   readonly id: string;
   readonly code: ViolationCode;
   readonly invariantId: InvariantId;
+  /** `path` is the template with the query string removed. */
   readonly target: { readonly id: string; readonly method: HttpMethod; readonly path: string; readonly layer: ProbeLayer };
   readonly sourceHint: string | null;
   readonly witness: Witness;

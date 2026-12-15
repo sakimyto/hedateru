@@ -67,9 +67,11 @@ test("stdio MCP: initialize, list tools, verify faulty then repaired with a sess
   const pack = await call("tools/call", { name: "hedateru_feedback_pack", arguments: { report: first.report } });
   expect(pack.result.structuredContent.capsule.schema).toBe("ofp/1");
 
-  const bad = await call("tools/call", { name: "hedateru_verify", arguments: { baseUrl: "file:///etc", config: {} } });
-  expect(bad.result.isError).toBe(true);
-  expect(bad.result.structuredContent.exitCode).toBe(2);
+  const badUrl = await call("tools/call", { name: "hedateru_verify", arguments: { baseUrl: "file:///etc", config: {} } });
+  expect(badUrl.error.code).toBe(-32602);
+  const badConfig = await call("tools/call", { name: "hedateru_verify", arguments: { baseUrl: app.baseUrl, config: {} } });
+  expect(badConfig.result.isError).toBe(true);
+  expect(badConfig.result.structuredContent.exitCode).toBe(2);
 
   const unknown = await call("nope/method");
   expect(unknown.error.code).toBe(-32601);

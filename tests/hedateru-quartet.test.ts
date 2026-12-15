@@ -73,7 +73,7 @@ describe("quartet: faulty -> still-broken -> repaired, and healthy", () => {
       const report = await new HedateruOracleEngine().verify({ baseUrl: healthy.baseUrl, config: healthy.config() });
       expect(report.rootCauses).toEqual([]);
       expect(report.partial).toBe(false);
-      expect(report.summary.checksRun).toBe(14);
+      expect(report.summary.checksRun).toBe(15); // 4 read targets x 3 principals, cache x (attacker, anon), 1 write
       expect(exitCodeOf(report)).toBe(0);
     } finally {
       await healthy.close();
@@ -98,21 +98,39 @@ describe("quartet: faulty -> still-broken -> repaired, and healthy", () => {
 });
 
 describe("calibration: a weakened oracle must fail the invariants", () => {
-  test("a shallow matcher misses leaks the real matcher finds", async () => {
-    // Only top-level JSON strings that equal the canary. Nested and text leaks slip through.
-    const shallow: CanaryMatcher = (canary, response) => {
-      try {
-        const body = JSON.parse(response.body) as Record<string, unknown>;
-        const key = Object.keys(body).find((k) => body[k] === canary);
-        return key ? { canary, location: "json", key: `$.${key}`, offset: 0 } : null;
-      } catch {
-        return null;
-      }
+  const READ_TARGETS = ["get-doc", "documents-join", "storage-object", "dashboard", "reports"];
+
+  test("L3: a matcher that passes every victim control but goes blind on attacker leaks is caught by the quartet", async () => {
+    // Sees each canary once (the victim's own control), then never again: the leaks slip through.
+    const firstSightingOnly = (): CanaryMatcher => {
+      const seen = new Set<string>();
+      return (canary, response) => {
+        if (seen.has(canary)) return null;
+        const hit = findCanary(canary, response);
+        if (hit) seen.add(canary);
+        return hit;
+      };
     };
     app.setMode("faulty");
-    const weak = await new HedateruOracleEngine({ matcher: shallow }).verify({ baseUrl: app.baseUrl, config: app.config() });
-    expect(keysOf(weak)).not.toEqual(expectedKeys);
-    expect(exitCodeOf(weak)).not.toBe(1);
+    const real = await new HedateruOracleEngine().verify({ baseUrl: app.baseUrl, config: app.config(READ_TARGETS) });
+    expect(exitCodeOf(real)).toBe(1);
+    expect(keysOf(real)).toEqual(expectedKeys.filter((k) => !k.endsWith("@document-update")));
+
+    const weak = await new HedateruOracleEngine({ matcher: firstSightingOnly() }).verify({ baseUrl: app.baseUrl, config: app.config(READ_TARGETS) });
+    // The positive control cannot save this matcher: every control passes, so the run looks clean.
+    expect(weak.incomplete).toEqual([]);
+    expect(weak.partial).toBe(false);
+    expect(weak.rootCauses).toEqual([]);
+    expect(exitCodeOf(weak)).toBe(0);
+    // Only the fixed expectation of the quartet tells it apart from the real oracle.
+    expect(keysOf(weak)).not.toEqual(keysOf(real));
+
+    // A write probe cannot be fooled the same way: a matcher blind to the attacker's canary finds
+    // neither canary in the overwritten readback, which is incomplete, never clean.
+    const victimOnly: CanaryMatcher = (canary, response) => (canary.includes("tenanta") ? findCanary(canary, response) : null);
+    const write = await new HedateruOracleEngine({ matcher: victimOnly }).verify({ baseUrl: app.baseUrl, config: app.config(["document-update"]) });
+    expect(write.rootCauses).toEqual([]);
+    expect(exitCodeOf(write)).toBe(3);
   });
 
   test("a blind matcher cannot report clean: the positive control turns it into exit 3", async () => {
@@ -127,9 +145,9 @@ describe("calibration: a weakened oracle must fail the invariants", () => {
     const c = canaryToken("seed", "tenant_a", "t");
     expect(canaryToken("seed", "tenant_a", "t")).toBe(c);
     expect(c).toMatch(/^hdtr_canary_tenanta_[0-9a-f]{16}$/);
-    expect(findCanary(c, { body: JSON.stringify({ a: [{ b: `x${c}` }] }), headers: {} })).toEqual({ canary: c, location: "json", key: "$.a[0].b", offset: 1 });
-    expect(findCanary(c, { body: `plain ${c}`, headers: {} })).toEqual({ canary: c, location: "text", key: "body", offset: 6 });
-    expect(findCanary(c, { body: "{}", headers: { "X-Debug": c } })?.location).toBe("header");
+    expect(findCanary(c, { body: JSON.stringify({ a: [{ b: `x${c}` }] }), headers: {} })).toEqual({ location: "json-value", depth: 3 });
+    expect(findCanary(c, { body: `plain ${c}`, headers: {} })).toEqual({ location: "text", depth: null });
+    expect(findCanary(c, { body: "{}", headers: { "X-Debug": c } })).toEqual({ location: "header", depth: null, headerRole: "other" });
     expect(findCanary(c, { body: JSON.stringify({ a: "hdtr_canary_tenanta_0000" }), headers: {} })).toBeNull();
   });
 });
@@ -319,7 +337,9 @@ describe("DELETE write probes", () => {
   test("a 500 readback is incomplete, not a leak", async () => {
     const report = await stub({ guarded: false, readbackStatus: 500 });
     expect(report.rootCauses).toEqual([]);
-    expect(report.incomplete).toEqual([{ targetId: "doc-delete", variant: "victim-readback", reason: "victim readback returned HTTP 500" }]);
+    expect(report.incomplete).toEqual([
+      { targetId: "doc-delete", variant: "victim-readback", reason: "victim readback returned HTTP 500 without the victim canary or an explicit 404/410" },
+    ]);
     expect(exitCodeOf(report)).toBe(3);
   });
 });

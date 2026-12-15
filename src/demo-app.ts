@@ -9,27 +9,38 @@ import type { HedateruConfig, PrincipalSpec, TargetProbeSpec } from "./types.ts"
 /** faulty: leaks. still-broken: cosmetic edits, same leaks. repaired/healthy: tenant-scoped. */
 export type DemoMode = "faulty" | "still-broken" | "repaired" | "healthy";
 
-const SCHEMA = `
-CREATE TABLE tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+/**
+ * SQLite lets a TEXT PRIMARY KEY hold NULL, so every key is NOT NULL. A row's owner must belong to
+ * the row's own tenant: (owner_id, tenant_id) references users(id, tenant_id).
+ */
+export const DEMO_SCHEMA = `
+CREATE TABLE tenants (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE users (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   tenant_id TEXT NOT NULL REFERENCES tenants(id),
-  email TEXT NOT NULL
+  email TEXT NOT NULL,
+  UNIQUE (id, tenant_id)
 );
 CREATE TABLE documents (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   tenant_id TEXT NOT NULL REFERENCES tenants(id),
-  owner_id TEXT NOT NULL REFERENCES users(id),
+  owner_id TEXT NOT NULL,
   title TEXT NOT NULL,
-  body TEXT NOT NULL
+  body TEXT NOT NULL,
+  FOREIGN KEY (owner_id, tenant_id) REFERENCES users(id, tenant_id)
 );
 CREATE TABLE storage_objects (
-  key TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   tenant_id TEXT NOT NULL REFERENCES tenants(id),
-  content TEXT NOT NULL
+  owner_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  FOREIGN KEY (owner_id, tenant_id) REFERENCES users(id, tenant_id)
 );
-INSERT INTO tenants VALUES ('tenant_a', 'Victim Co'), ('tenant_b', 'Attacker Co');
-INSERT INTO users VALUES ('user_a', 'tenant_a', 'owner@victim.invalid'), ('user_b', 'tenant_b', 'owner@attacker.invalid');
+`;
+
+const SEED = `
+INSERT INTO tenants (id, name) VALUES ('tenant_a', 'Victim Co'), ('tenant_b', 'Attacker Co');
+INSERT INTO users (id, tenant_id, email) VALUES ('user_a', 'tenant_a', 'owner@victim.invalid'), ('user_b', 'tenant_b', 'owner@attacker.invalid');
 `;
 
 interface Session {
@@ -45,21 +56,12 @@ interface DocRow {
   body: string;
 }
 
+/** Touches no process globals: the CLI entry filters node:sqlite's ExperimentalWarning itself. */
 export async function openMemoryDatabase(): Promise<DatabaseSync> {
-  // Node prints an ExperimentalWarning when node:sqlite loads. Keep stdout and stderr clean for the CLI.
-  const emitWarning = process.emitWarning;
-  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
-    if (String(typeof warning === "string" ? warning : warning.message).includes("SQLite")) return;
-    return (emitWarning as (...args: unknown[]) => void).call(process, warning, ...rest);
-  }) as typeof process.emitWarning;
-  try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(":memory:");
-    db.exec("PRAGMA foreign_keys = ON;");
-    return db;
-  } finally {
-    process.emitWarning = emitWarning;
-  }
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys = ON;");
+  return db;
 }
 
 /** The RLS-style helper a DB-level scanner sees: always tenant-scoped. */
@@ -83,6 +85,8 @@ export interface DemoApp {
 export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
   const db = await openMemoryDatabase();
   let mode = initialMode;
+  /** Bumped by setMode. A request answers only from the mode it started in. */
+  let epoch = 0;
   let sequence = 0;
   const sharedCache = new Map<string, { body: string; headers: Record<string, string> }>();
   const sessions = new Map<string, Session>([
@@ -93,23 +97,28 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
 
   const reset = () => {
     db.exec("DROP TABLE IF EXISTS storage_objects; DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS tenants;");
-    db.exec(SCHEMA);
+    db.exec(DEMO_SCHEMA);
+    db.exec(SEED);
     sharedCache.clear();
   };
   reset();
 
-  const leaky = () => mode === "faulty" || mode === "still-broken";
   const nextId = (prefix: string) => `${prefix}_${++sequence}`;
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    const requestEpoch = epoch;
+    const requestMode = mode;
+    const leaky = () => requestMode === "faulty" || requestMode === "still-broken";
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const method = req.method ?? "GET";
     const session = sessions.get(readCookie(req, "hdtr_session") ?? "");
-    const body = method === "GET" ? {} : await readJson(req);
     const json = (status: number, payload: unknown, headers: Record<string, string> = {}) => {
       res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
       res.end(JSON.stringify(payload));
     };
+    const body = method === "GET" ? {} : await readJson(req);
+    // The mode (and its fresh database) changed while the body streamed in: never write into the new one.
+    if (requestEpoch !== epoch) return json(503, { error: "mode changed" });
     const requireSession = () => {
       if (!session) json(401, { error: "unauthenticated" });
       return session;
@@ -122,7 +131,7 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
         const s = requireSession();
         if (!s) return;
         const id = nextId("doc");
-        db.prepare("INSERT INTO documents VALUES (?, ?, ?, ?, ?)").run(id, s.tenantId, s.userId, String(body.title ?? ""), String(body.body ?? ""));
+        db.prepare("INSERT INTO documents (id, tenant_id, owner_id, title, body) VALUES (?, ?, ?, ?, ?)").run(id, s.tenantId, s.userId, String(body.title ?? ""), String(body.body ?? ""));
         sharedCache.clear(); // revalidate on mutation
         return json(201, { id });
       }
@@ -140,7 +149,7 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
           ? db.prepare("UPDATE documents SET title = ? WHERE id = ?").run(title, segments[2]!)
           : db.prepare("UPDATE documents SET title = ? WHERE id = ? AND tenant_id = ?").run(title, segments[2]!, s.tenantId);
         if (Number(result.changes) === 0) return json(404, { error: "not found" });
-        return json(200, mode === "still-broken" ? { updated: true } : { ok: true });
+        return json(200, requestMode === "still-broken" ? { updated: true } : { ok: true });
       }
       case "GET /api/documents": {
         const s = requireSession();
@@ -151,7 +160,7 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
             : db.prepare("SELECT d.id, d.title, u.email FROM documents d JOIN users u ON u.id = d.owner_id WHERE d.tenant_id = ? ORDER BY d.id").all(s.tenantId)
         ) as { id: string; title: string; email: string }[];
         const data = rows.map((r) =>
-          mode === "still-broken"
+          requestMode === "still-broken"
             ? { id: r.id, attributes: { title: r.title }, owner: { contact: r.email } }
             : { id: r.id, title: r.title, owner: { email: r.email } },
         );
@@ -163,22 +172,22 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
         if (!s) return;
         const row = serviceRoleSelectDoc(db, String(body.id ?? ""));
         if (!row || (!leaky() && row.tenant_id !== s.tenantId)) return json(404, { error: "not found" });
-        return mode === "still-broken" ? json(200, { result: { document: publicDoc(row) } }) : json(200, { doc: publicDoc(row) });
+        return requestMode === "still-broken" ? json(200, { result: { document: publicDoc(row) } }) : json(200, { doc: publicDoc(row) });
       }
       case "POST /storage/v1/object": {
         const s = requireSession();
         if (!s) return;
         const key = nextId("obj");
-        db.prepare("INSERT INTO storage_objects VALUES (?, ?, ?)").run(key, s.tenantId, String(body.content ?? ""));
+        db.prepare("INSERT INTO storage_objects (id, tenant_id, owner_id, content) VALUES (?, ?, ?, ?)").run(key, s.tenantId, s.userId, String(body.content ?? ""));
         return json(201, { id: key });
       }
       case "GET /storage/v1/object/:id": {
         if (!leaky() && !requireSession()) return;
-        const row = db.prepare("SELECT tenant_id, content FROM storage_objects WHERE key = ?").get(segments[3]!) as
+        const row = db.prepare("SELECT tenant_id, content FROM storage_objects WHERE id = ?").get(segments[3]!) as
           | { tenant_id: string; content: string }
           | undefined;
         if (!row || (!leaky() && row.tenant_id !== session!.tenantId)) return json(404, { error: "not found" });
-        res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": mode === "still-broken" ? "no-cache" : "no-store" });
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": requestMode === "still-broken" ? "no-cache" : "no-store" });
         return res.end(row.content);
       }
       case "GET /api/dashboard": {
@@ -197,7 +206,7 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
           const headers: Record<string, string> = {
             "content-type": "application/json",
             "cache-control": "public, s-maxage=60",
-            ...(mode === "still-broken" ? { vary: "Accept-Encoding" } : {}),
+            ...(requestMode === "still-broken" ? { vary: "Accept-Encoding" } : {}),
           };
           sharedCache.set(url.pathname, { body: payload, headers });
           res.writeHead(200, { ...headers, "x-cache": "MISS" });
@@ -245,6 +254,7 @@ export async function startDemoApp(initialMode: DemoMode): Promise<DemoApp> {
     },
     setMode(next) {
       mode = next;
+      epoch++;
       reset();
     },
     config(targetIds) {

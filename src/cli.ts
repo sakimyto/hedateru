@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
+import { readBoundedFile } from "./bounded-read.ts";
 import { parseHedateruConfig } from "./config.ts";
 import { openMemoryDatabase } from "./demo-app.ts";
 import { runDemo, type DemoResult } from "./demo.ts";
 import { discoverProjectSources } from "./discover.ts";
 import { runMcpServer } from "./mcp.ts";
 import { packHedateruOfp, parseHedateruOfp, type HedateruOfp } from "./ofp.ts";
-import { DEFAULT_BUDGET_MS, HedateruOracleEngine } from "./oracle.ts";
+import { DEFAULT_BUDGET_MS, HedateruOracleEngine, parseHttpOrigin } from "./oracle.ts";
 import { TOOL_VERSION, exitCodeOf, type ExitCode, type VerifyReport } from "./types.ts";
 
 const USAGE = `hedateru ${TOOL_VERSION}: prove tenant isolation on a running app with per-run canaries.
@@ -25,6 +26,10 @@ Usage:
 Exit codes: 0 clean, 1 confirmed leak, 2 invalid input, 3 incomplete (no confirmed leak).
 `;
 
+export const MAX_CONFIG_BYTES = 256 * 1024;
+export const MAX_REPORT_BYTES = 1024 * 1024;
+
+/** Messages name the flag or file role, never a value the user passed: those can hold tokens or URLs. */
 class UsageError extends Error {}
 
 type Format = "json" | "pretty";
@@ -39,7 +44,7 @@ function parseArgs(args: readonly string[], valueFlags: readonly string[]): { po
       continue;
     }
     const [name, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
-    if (!valueFlags.includes(name)) throw new UsageError(`Unknown flag: ${name}`);
+    if (!valueFlags.includes(name)) throw new UsageError("Unknown flag");
     if (flags.has(name)) throw new UsageError(`Duplicate flag: ${name}`);
     const value = inline ?? args[++i];
     if (value === undefined || value === "" || (inline === undefined && value.startsWith("--"))) throw new UsageError(`${name} needs a value`);
@@ -50,7 +55,7 @@ function parseArgs(args: readonly string[], valueFlags: readonly string[]): { po
 
 function formatOf(flags: Map<string, string>): Format {
   const format = flags.get("--format") ?? "json";
-  if (format !== "json" && format !== "pretty") throw new UsageError(`--format must be json or pretty, got ${format}`);
+  if (format !== "json" && format !== "pretty") throw new UsageError("--format must be json or pretty");
   return format;
 }
 
@@ -58,17 +63,15 @@ function expectPositionals(positionals: string[], count: number, what: string) {
   if (positionals.length !== count) throw new UsageError(`Expected ${what}`);
 }
 
-function readJsonFile(path: string, what: string): unknown {
-  let text: string;
-  try {
-    text = readFileSync(resolve(path), "utf8");
-  } catch {
-    throw new UsageError(`Cannot read ${what}: ${path}`);
+function readJsonFile(path: string, what: string, maxBytes: number): { text: string; value: unknown } {
+  const read = readBoundedFile(resolve(path), maxBytes);
+  if (!read.ok) {
+    throw new UsageError(read.reason === "too-large" ? `${what} file exceeds ${maxBytes} bytes` : read.reason === "not-a-file" ? `${what} is not a regular file` : `Cannot read the ${what} file`);
   }
   try {
-    return JSON.parse(text);
+    return { text: read.text, value: JSON.parse(read.text) };
   } catch {
-    throw new UsageError(`${what} is not valid JSON: ${path}`);
+    throw new UsageError(`${what} file is not valid JSON`);
   }
 }
 
@@ -80,23 +83,17 @@ async function verify(args: readonly string[]): Promise<ExitCode> {
   const { positionals, flags } = parseArgs(args, ["--config", "--source", "--budget", "--format"]);
   const format = formatOf(flags);
   expectPositionals(positionals, 1, "one <url>");
-  let baseUrl: string;
-  try {
-    const url = new URL(positionals[0]!);
-    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error();
-    baseUrl = url.origin;
-  } catch {
-    throw new UsageError(`Not an http(s) URL: ${positionals[0]}`);
-  }
+  const baseUrl = parseHttpOrigin(positionals[0]);
+  if (!baseUrl) throw new UsageError("<url> must be an http(s) URL with a host and no credentials");
   const configPath = flags.get("--config");
   if (!configPath) throw new UsageError("verify needs --config <file.json>");
-  const parsed = parseHedateruConfig(readJsonFile(configPath, "config"));
+  const parsed = parseHedateruConfig(readJsonFile(configPath, "config", MAX_CONFIG_BYTES).value);
   if (!parsed.ok) throw new UsageError(`Invalid config:\n  ${parsed.errors.join("\n  ")}`);
   const budgetFlag = flags.get("--budget");
   const budgetMs = budgetFlag === undefined ? DEFAULT_BUDGET_MS : Number(budgetFlag);
-  if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0) throw new UsageError(`--budget must be a positive integer of ms, got ${budgetFlag}`);
+  if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0) throw new UsageError("--budget must be a positive integer of ms");
   const sourceDir = flags.get("--source");
-  if (sourceDir !== undefined && !statSync(sourceDir, { throwIfNoEntry: false })?.isDirectory()) throw new UsageError(`--source is not a directory: ${sourceDir}`);
+  if (sourceDir !== undefined && !statSync(sourceDir, { throwIfNoEntry: false })?.isDirectory()) throw new UsageError("--source is not a directory");
   const sources = sourceDir === undefined ? undefined : discoverProjectSources(resolve(sourceDir));
   const report = await new HedateruOracleEngine().verify({ baseUrl, config: parsed.value, budgetMs, ...(sources ? { sources } : {}) });
   print(format, report, () => prettyReport(baseUrl, report));
@@ -108,7 +105,7 @@ function prettyReport(baseUrl: string, report: VerifyReport): string {
   for (const cause of report.rootCauses) {
     const w = cause.witness;
     lines.push(`✗ ${cause.code}  ${cause.target.id}  ${cause.target.method} ${cause.target.path}`);
-    lines.push(`    seen by ${[w.principal, ...(cause.alsoReproducedBy ?? [])].join(", ")} at ${w.match.location} ${w.match.key} (HTTP ${w.response.status})`);
+    lines.push(`    seen by ${[w.principal, ...(cause.alsoReproducedBy ?? [])].join(", ")} at ${w.match.location}${w.match.depth === null ? "" : ` depth ${w.match.depth}`} (HTTP ${w.response.status})`);
     if (cause.sourceHint) lines.push(`    source ${cause.sourceHint}`);
     lines.push(`    fix ${cause.fixHint}`);
   }
@@ -143,9 +140,10 @@ function feedback(args: readonly string[]): ExitCode {
   const format = formatOf(flags);
   if (positionals[0] !== "pack") throw new UsageError("Expected: feedback pack <file>");
   expectPositionals(positionals, 2, "feedback pack <file>");
-  const raw = readJsonFile(positionals[1]!, "input");
-  const isCapsule = !!raw && typeof raw === "object" && "schema" in raw;
-  const packed = isCapsule ? parseHedateruOfp(raw) : packHedateruOfp(raw);
+  const { text, value } = readJsonFile(positionals[1]!, "input", MAX_REPORT_BYTES);
+  const isCapsule = !!value && typeof value === "object" && "schema" in value;
+  // A capsule is checked on its raw text: size cap and canonical form apply to the bytes as sent.
+  const packed = isCapsule ? parseHedateruOfp(text) : packHedateruOfp(value);
   if (!packed.ok) throw new UsageError(`Invalid ${isCapsule ? "ofp/1 capsule" : "report"}:\n  ${packed.errors.join("\n  ")}`);
   print(format, packed.value, () => prettyCapsule(packed.value));
   return 0;
@@ -205,19 +203,27 @@ export async function main(argv: readonly string[]): Promise<ExitCode> {
       case "--help":
       case "-h":
       case "help":
+        if (rest.length) throw new UsageError(`${command} takes no arguments`);
         process.stdout.write(USAGE);
         return 0;
       default:
-        throw new UsageError(command ? `Unknown command: ${command}` : "Missing command");
+        throw new UsageError(command ? "Unknown command" : "Missing command");
     }
   } catch (error) {
     if (error instanceof UsageError) {
       process.stderr.write(`hedateru: ${error.message}\n\n${USAGE}`);
       return 2;
     }
-    process.stderr.write(`hedateru: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.stderr.write(`hedateru: internal error${error instanceof Error ? ` (${error.name})` : ""}\n`);
     return 3;
   }
 }
 
+// node:sqlite (demo only) prints an ExperimentalWarning. Filter it once, here at the process entry,
+// so the library never patches process globals.
+process.removeAllListeners("warning");
+process.on("warning", (warning) => {
+  if (warning.name === "ExperimentalWarning" && /SQLite/.test(warning.message)) return;
+  process.stderr.write(`${warning.name}: ${warning.message}\n`);
+});
 process.exitCode = await main(process.argv.slice(2));

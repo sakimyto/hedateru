@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { createHash, randomBytes } from "node:crypto";
-import type { CanaryMatch } from "./types.ts";
+import type { CanaryMatch, HeaderRole } from "./types.ts";
 
 export const CANARY_PREFIX = "hdtr_canary_";
 
@@ -23,41 +23,50 @@ export interface ObservedResponse {
 
 export type CanaryMatcher = (canary: string, response: ObservedResponse) => CanaryMatch | null;
 
-/** Where `canary` occurs in the response: deepest JSON key, raw body offset, or header name. */
+/**
+ * Where `canary` occurs in the response. A JSON body is decoded first, so `hdtr_canary...`
+ * still matches; the raw text scan is only the fallback. The result names a location kind and
+ * depth, never a key, header name or value from the response.
+ */
 export const findCanary: CanaryMatcher = (canary, response) => {
   for (const [name, value] of Object.entries(response.headers)) {
-    const offset = value.indexOf(canary);
-    if (offset >= 0) return { canary, location: "header", key: name.toLowerCase(), offset };
+    if (value.includes(canary)) return { location: "header", depth: null, headerRole: headerRoleOf(name) };
   }
-  const bodyOffset = response.body.indexOf(canary);
-  if (bodyOffset < 0) return null;
   let parsed: unknown;
+  let isJson = true;
   try {
     parsed = JSON.parse(response.body);
   } catch {
-    return { canary, location: "text", key: "body", offset: bodyOffset };
+    isJson = false;
   }
-  const hit = findInJson(parsed, canary, "$");
-  return hit ?? { canary, location: "text", key: "body", offset: bodyOffset };
+  if (isJson) {
+    const hit = findInJson(parsed, canary, 0);
+    if (hit) return hit;
+  }
+  return response.body.includes(canary) ? { location: "text", depth: null } : null;
 };
 
-function findInJson(value: unknown, canary: string, path: string): CanaryMatch | null {
-  if (typeof value === "string") {
-    const offset = value.indexOf(canary);
-    return offset >= 0 ? { canary, location: "json", key: path, offset } : null;
-  }
+export function headerRoleOf(name: string): HeaderRole {
+  const n = name.toLowerCase();
+  if (n === "set-cookie") return "set-cookie";
+  if (n === "authorization" || n === "www-authenticate" || n.startsWith("proxy-auth")) return "auth";
+  if (n === "location" || n === "content-location" || n === "refresh") return "location";
+  return "other";
+}
+
+function findInJson(value: unknown, canary: string, depth: number): CanaryMatch | null {
+  if (typeof value === "string") return value.includes(canary) ? { location: "json-value", depth } : null;
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      const hit = findInJson(value[i], canary, `${path}[${i}]`);
+    for (const item of value) {
+      const hit = findInJson(item, canary, depth + 1);
       if (hit) return hit;
     }
     return null;
   }
   if (value && typeof value === "object") {
     for (const [key, child] of Object.entries(value)) {
-      const keyOffset = key.indexOf(canary);
-      if (keyOffset >= 0) return { canary, location: "json", key: `${path}{key}`, offset: keyOffset };
-      const hit = findInJson(child, canary, /^[A-Za-z_$][\w$]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`);
+      if (key.includes(canary)) return { location: "json-key", depth: depth + 1 };
+      const hit = findInJson(child, canary, depth + 1);
       if (hit) return hit;
     }
   }

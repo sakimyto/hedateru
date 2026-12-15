@@ -67,9 +67,9 @@ describe("ofp/1 capsule", () => {
 
   test("rejects unknown keys, oversize input, and a tampered hash", () => {
     const extra = parseHedateruOfp(reseal((c) => (c.findings[0].note = "hi")));
-    expect(!extra.ok && extra.errors).toContain('$.findings[0]: unknown key "note"');
+    expect(!extra.ok && extra.errors).toContain("$.findings[0]: unknown key");
     const topExtra = parseHedateruOfp(reseal((c) => (c.debug = true)));
-    expect(!topExtra.ok && topExtra.errors).toContain('$: unknown key "debug"');
+    expect(!topExtra.ok && topExtra.errors).toContain("$: unknown key");
 
     const big = parseHedateruOfp(JSON.stringify({ ...capsule, pad: "x".repeat(OFP_MAX_BYTES) }));
     expect(!big.ok && big.errors).toEqual([`capsule exceeds ${OFP_MAX_BYTES} bytes`]);

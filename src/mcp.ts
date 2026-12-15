@@ -5,17 +5,20 @@ import { parseHedateruConfig } from "./config.ts";
 import { discoverProjectSources } from "./discover.ts";
 import { runDemo } from "./demo.ts";
 import { packHedateruOfp } from "./ofp.ts";
-import { DEFAULT_BUDGET_MS, HedateruOracleEngine } from "./oracle.ts";
+import { DEFAULT_BUDGET_MS, HedateruOracleEngine, parseHttpOrigin } from "./oracle.ts";
 import { TOOL_NAME, TOOL_VERSION, exitCodeOf } from "./types.ts";
 
 type Json = Record<string, unknown>;
-type Framing = "newline" | "content-length";
+export type Framing = "newline" | "content-length";
+
+export const MAX_HEADER_BYTES = 1024;
+export const MAX_MESSAGE_BYTES = 1024 * 1024;
 
 const TOOLS = [
   {
     name: "hedateru_verify",
     description:
-      "Probe a running app for cross-tenant, unauthenticated, storage, write and shared-cache leaks with per-run canaries. Keeps a session so a later call reports delta.fixed / remaining / newlyIntroduced.",
+      "Probe a running app for cross-tenant, unauthenticated, storage, write and shared-cache leaks with per-run canaries. Keeps a session per (session, origin) so a later call reports delta.fixed / remaining / newlyIntroduced.",
     inputSchema: {
       type: "object",
       properties: {
@@ -41,9 +44,117 @@ const TOOLS = [
   },
 ] as const;
 
-export async function runMcpServer(input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
-  const sessions = new Map<string, HedateruOracleEngine>();
+export type FrameEvent = { readonly kind: "message"; readonly framing: Framing; readonly text: string } | { readonly kind: "error"; readonly framing: Framing };
+
+const HEADER_START = /^\s*content-(?:length|type)\s*:/i;
+const HEADER_TOKEN = /content-length\s*:/i;
+
+/**
+ * Splits a byte stream into JSON-RPC messages with bounded memory. A bad or oversized frame
+ * yields one "error" event, then the reader skips to the next `Content-Length:` header (or the
+ * next newline), so later valid requests still get answered.
+ */
+export function createFrameReader(emit: (event: FrameEvent) => void): { push(chunk: Buffer): void; end(): void } {
   let buffer = Buffer.alloc(0);
+  let resync: Framing | null = null;
+
+  const contentLength = (header: string): number | null => {
+    let length: number | null = null;
+    for (const line of header.split("\r\n")) {
+      const m = /^\s*([A-Za-z-]+)\s*:\s*(.*?)\s*$/.exec(line);
+      if (!m) return null;
+      if (m[1]!.toLowerCase() !== "content-length") continue;
+      if (length !== null || !/^\d{1,10}$/.test(m[2]!)) return null;
+      length = Number(m[2]);
+    }
+    return length;
+  };
+
+  const fail = (framing: Framing, drop: number) => {
+    emit({ kind: "error", framing });
+    buffer = buffer.subarray(drop);
+    resync = framing;
+  };
+
+  const drain = () => {
+    for (;;) {
+      if (resync === "content-length") {
+        const at = buffer.toString("latin1").search(HEADER_TOKEN);
+        if (at < 0) {
+          buffer = buffer.subarray(Math.max(0, buffer.length - 32)); // keep a possibly split token
+          return;
+        }
+        buffer = buffer.subarray(at);
+        resync = null;
+      } else if (resync === "newline") {
+        const newline = buffer.indexOf(0x0a);
+        if (newline < 0) {
+          buffer = Buffer.alloc(0);
+          return;
+        }
+        buffer = buffer.subarray(newline + 1);
+        resync = null;
+      }
+      if (!buffer.length) return;
+      const start = HEADER_START.exec(buffer.subarray(0, 64).toString("latin1"));
+      if (start) {
+        const end = buffer.indexOf("\r\n\r\n");
+        if (end < 0 ? buffer.length > MAX_HEADER_BYTES : end > MAX_HEADER_BYTES) {
+          fail("content-length", start[0].length);
+          continue;
+        }
+        if (end < 0) return;
+        const length = contentLength(buffer.subarray(0, end).toString("latin1"));
+        if (length === null || length > MAX_MESSAGE_BYTES) {
+          fail("content-length", end + 4);
+          continue;
+        }
+        if (buffer.length < end + 4 + length) return;
+        emit({ kind: "message", framing: "content-length", text: buffer.subarray(end + 4, end + 4 + length).toString("utf8") });
+        buffer = buffer.subarray(end + 4 + length);
+        continue;
+      }
+      const newline = buffer.indexOf(0x0a);
+      if (newline < 0 ? buffer.length > MAX_MESSAGE_BYTES : newline > MAX_MESSAGE_BYTES) {
+        if (newline < 0) fail("newline", buffer.length);
+        else fail("newline", 0);
+        continue;
+      }
+      if (newline < 0) return;
+      const line = buffer.subarray(0, newline).toString("utf8").trim();
+      buffer = buffer.subarray(newline + 1);
+      if (line) emit({ kind: "message", framing: "newline", text: line });
+    }
+  };
+
+  return {
+    push(chunk) {
+      buffer = Buffer.concat([buffer, chunk]);
+      drain();
+    },
+    end() {
+      const rest = buffer.toString("utf8").trim();
+      buffer = Buffer.alloc(0);
+      if (!rest || resync) return;
+      // A last newline-delimited message may lack its "\n"; anything else left over is a truncated frame.
+      if (HEADER_START.test(rest)) emit({ kind: "error", framing: "content-length" });
+      else emit({ kind: "message", framing: "newline", text: rest });
+    },
+  };
+}
+
+class RpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export async function runMcpServer(input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
+  /** One engine per (session name, origin): deltas from different apps never mix. */
+  const sessions = new Map<string, HedateruOracleEngine>();
   let queue = Promise.resolve();
 
   const send = (framing: Framing, message: Json) => {
@@ -60,16 +171,17 @@ export async function runMcpServer(input: NodeJS.ReadableStream = process.stdin,
   const callTool = async (name: unknown, args: Json) => {
     switch (name) {
       case "hedateru_verify": {
-        const baseUrl = typeof args.baseUrl === "string" && /^https?:\/\//.test(args.baseUrl) ? args.baseUrl : null;
+        const origin = parseHttpOrigin(args.baseUrl);
+        if (!origin) throw new RpcError(-32602, "Invalid params: baseUrl must be an http(s) URL with a host");
         const parsed = parseHedateruConfig(args.config);
         const budget = args.budgetMs === undefined ? DEFAULT_BUDGET_MS : Number(args.budgetMs);
-        const errors = [...(baseUrl ? [] : ["baseUrl: expected an http(s) URL"]), ...(parsed.ok ? [] : parsed.errors), ...(Number.isSafeInteger(budget) && budget > 0 ? [] : ["budgetMs: expected a positive integer"])];
-        if (errors.length || !parsed.ok || !baseUrl) return toolResult({ exitCode: 2, errors }, true);
-        const session = typeof args.session === "string" && args.session ? args.session : "default";
-        const engine = sessions.get(session) ?? new HedateruOracleEngine();
-        sessions.set(session, engine);
+        const errors = [...(parsed.ok ? [] : parsed.errors), ...(Number.isSafeInteger(budget) && budget > 0 ? [] : ["budgetMs: expected a positive integer"])];
+        if (errors.length || !parsed.ok) return toolResult({ exitCode: 2, errors }, true);
+        const key = JSON.stringify([typeof args.session === "string" && args.session ? args.session : "default", origin]);
+        const engine = sessions.get(key) ?? new HedateruOracleEngine();
+        sessions.set(key, engine);
         const sources = typeof args.sourceDir === "string" ? discoverProjectSources(args.sourceDir) : undefined;
-        const report = await engine.verify({ baseUrl, config: parsed.value, budgetMs: budget, ...(sources ? { sources } : {}) });
+        const report = await engine.verify({ baseUrl: origin, config: parsed.value, budgetMs: budget, ...(sources ? { sources } : {}) });
         return toolResult({ exitCode: exitCodeOf(report), report });
       }
       case "hedateru_demo": {
@@ -81,7 +193,7 @@ export async function runMcpServer(input: NodeJS.ReadableStream = process.stdin,
         return packed.ok ? toolResult({ exitCode: 0, capsule: packed.value }) : toolResult({ exitCode: 2, errors: packed.errors }, true);
       }
       default:
-        return null;
+        throw new RpcError(-32602, "Unknown tool");
     }
   };
 
@@ -107,55 +219,44 @@ export async function runMcpServer(input: NodeJS.ReadableStream = process.stdin,
         return reply({ tools: TOOLS });
       case "tools/call": {
         try {
-          const result = await callTool(p.name, (p.arguments && typeof p.arguments === "object" ? p.arguments : {}) as Json);
-          return result ? reply(result) : fail(-32602, `Unknown tool: ${String(p.name)}`);
+          return reply(await callTool(p.name, (p.arguments && typeof p.arguments === "object" ? p.arguments : {}) as Json));
         } catch (error) {
-          return reply(toolResult({ exitCode: 3, error: error instanceof Error ? error.message : String(error) }, true));
+          if (error instanceof RpcError) return fail(error.code, error.message);
+          return reply(toolResult({ exitCode: 3, error: "internal error" }, true));
         }
       }
       default:
-        return fail(-32601, `Method not found: ${String(method)}`);
+        return fail(-32601, "Method not found");
     }
   };
 
-  const enqueue = (framing: Framing, text: string) => {
-    let message: unknown;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      send(framing, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+  // Every reply, framing errors included, goes through one queue so answers keep request order.
+  const reader = createFrameReader((event) => {
+    if (event.kind === "error") {
+      queue = queue.then(() => send(event.framing, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
       return;
     }
-    queue = queue.then(() => handle(framing, message)).catch(() => undefined);
-  };
-
-  const drain = () => {
-    for (;;) {
-      const head = buffer.subarray(0, 64).toString("utf8");
-      if (/^\s*Content-Length:/i.test(head)) {
-        const end = buffer.indexOf("\r\n\r\n");
-        if (end < 0) return;
-        const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0, end).toString("utf8"))?.[1]);
-        if (!Number.isFinite(length) || buffer.length < end + 4 + length) return;
-        enqueue("content-length", buffer.subarray(end + 4, end + 4 + length).toString("utf8"));
-        buffer = buffer.subarray(end + 4 + length);
-        continue;
-      }
-      const newline = buffer.indexOf("\n");
-      if (newline < 0) return;
-      const line = buffer.subarray(0, newline).toString("utf8").trim();
-      buffer = buffer.subarray(newline + 1);
-      if (line) enqueue("newline", line);
+    let message: unknown;
+    try {
+      message = JSON.parse(event.text);
+    } catch {
+      queue = queue.then(() => send(event.framing, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+      return;
     }
-  };
+    queue = queue.then(() => handle(event.framing, message)).catch(() => undefined);
+  });
 
   await new Promise<void>((resolve) => {
-    input.on("data", (chunk: Buffer | string) => {
-      buffer = Buffer.concat([buffer, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
-      drain();
-    });
-    input.on("end", resolve);
-    input.on("close", resolve);
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      reader.end();
+      resolve();
+    };
+    input.on("data", (chunk: Buffer | string) => reader.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk));
+    input.on("end", finish);
+    input.on("close", finish);
   });
   await queue;
 }
