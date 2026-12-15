@@ -187,8 +187,10 @@ export class HedateruOracleEngine {
           continue;
         }
         const readback = await send(victim, "GET", controlPath, undefined);
-        if (!readback.ok) {
-          fail("victim-readback", readback.reason, [code]);
+        // Only a readable answer is evidence: 2xx, or 404/410 after a DELETE. Anything else proves nothing.
+        const usable = readback.ok && (readback.status < 300 || (target.method === "DELETE" && (readback.status === 404 || readback.status === 410)));
+        if (!readback.ok || !usable) {
+          fail("victim-readback", readback.ok ? `victim readback returned HTTP ${readback.status}` : readback.reason, [code]);
           continue;
         }
         checksRun++;

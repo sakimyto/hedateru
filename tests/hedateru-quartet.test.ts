@@ -257,3 +257,69 @@ describe("discoverProjectSources", () => {
     expect(report.rootCauses[0]!.sourceHint).toBe("app/documents/actions.ts:5");
   });
 });
+
+describe("DELETE write probes", () => {
+  /** A one-document stub: the attacker's DELETE removes the victim's doc unless `guarded`. */
+  async function stub(options: { guarded: boolean; readbackStatus?: number }) {
+    let doc: string | null = null;
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        const who = req.headers.cookie?.includes("victim") ? "victim" : req.headers.cookie?.includes("attacker") ? "attacker" : "anon";
+        if (req.method === "POST") {
+          doc = JSON.parse(raw).title;
+          return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ id: "d1" }));
+        }
+        if (req.method === "DELETE") {
+          if (!options.guarded || who === "victim") doc = null;
+          return res.writeHead(options.guarded && who !== "victim" ? 404 : 204).end();
+        }
+        if (who !== "victim") return res.writeHead(404).end();
+        if (options.readbackStatus && doc === null) return res.writeHead(options.readbackStatus).end();
+        return doc === null ? res.writeHead(404).end() : res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ title: doc }));
+      });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const principal = (role: "victim" | "attacker", tenantId: string) => ({ id: role, role, tenantId, headers: {}, cookies: { s: role } });
+    const config = {
+      principals: { victim: principal("victim", "t_a"), attacker: principal("attacker", "t_b"), anon: { id: "anon", role: "anon" as const, tenantId: null, headers: {}, cookies: {} } },
+      targets: [
+        {
+          id: "doc-delete",
+          method: "DELETE" as const,
+          path: "/docs/{resourceId}",
+          layer: "api-route" as const,
+          seed: { method: "POST" as const, path: "/docs", body: { title: "{canary}" } },
+          writePayload: {},
+          verifyPath: "/docs/{resourceId}",
+        },
+      ],
+    };
+    const report = await new HedateruOracleEngine().verify({ baseUrl: url, config, budgetMs: 1000 });
+    server.closeAllConnections();
+    server.close();
+    return report;
+  }
+
+  test("an attacker deleting the victim's resource is a write leak", async () => {
+    const report = await stub({ guarded: false });
+    expect(keysOf(report)).toEqual(["CROSS_TENANT_WRITE_LEAK@doc-delete"]);
+    expect(report.rootCauses[0]!.witness.readback).toEqual({ pathTemplate: "/docs/{resourceId}", status: 404 });
+  });
+
+  test("a guarded DELETE is clean", async () => {
+    const report = await stub({ guarded: true });
+    expect(report.rootCauses).toEqual([]);
+    expect(exitCodeOf(report)).toBe(0);
+  });
+
+  test("a 500 readback is incomplete, not a leak", async () => {
+    const report = await stub({ guarded: false, readbackStatus: 500 });
+    expect(report.rootCauses).toEqual([]);
+    expect(report.incomplete).toEqual([{ targetId: "doc-delete", variant: "victim-readback", reason: "victim readback returned HTTP 500" }]);
+    expect(exitCodeOf(report)).toBe(3);
+  });
+});

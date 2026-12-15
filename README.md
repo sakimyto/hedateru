@@ -91,7 +91,7 @@ Tools: `hedateru_verify` (keeps a per-session `delta`), `hedateru_demo`, `hedate
 
 ## Notes
 
-- Runs on Node.js 22.5+ and Bun. `hedateru doctor` checks the runtime.
+- `verify` and `mcp` run on Node.js 22.5+ and Bun. `demo` and `doctor` load `node:sqlite`, which Node ships unflagged from 22.13. Checked on Node 24 and Bun 1.4. `hedateru doctor` checks the runtime.
 - DB影響: 検証用インメモリSQLiteのみ. hedateru stores nothing. Only the demo app opens `DatabaseSync(':memory:')` with `tenants`, `users`, `documents` and `storage_objects`.
 - Development: `bun run typecheck`, `bun run build`, `bun test`.
 
