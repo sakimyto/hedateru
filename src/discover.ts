@@ -218,7 +218,7 @@ function resolveObjectLiteralProperty(obj: ts.ObjectLiteralExpression, propName:
       continue;
     }
     if (ts.isSetAccessorDeclaration(prop) && staticPropName(prop.name) === propName) {
-      matched = null;
+      if (!matched || !ts.isGetAccessorDeclaration(matched)) matched = null;
       continue;
     }
     if (

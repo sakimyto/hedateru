@@ -923,6 +923,43 @@ describe("H10/M2/M3: source discovery", () => {
         "}",
       ].join("\n"),
     );
+    write(
+      root,
+      "app/api/ts-shapes/getter-computed-setter/route.ts",
+      [
+        "export const { GET, POST } = {",
+        "  get GET() {",
+        "    return () => createAdminClient()",
+        "  },",
+        '  set ["GET"](_fn: () => number) {},',
+        "  POST: () => 2",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/getter-plain-setter/route.ts",
+      [
+        "export const { GET, POST } = {",
+        "  get GET() {",
+        "    return () => createAdminClient()",
+        "  },",
+        "  set GET(_fn: () => number) {},",
+        "  POST: () => 2",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/data-then-setter/route.ts",
+      [
+        "export const { GET, POST } = {",
+        "  GET: () => createAdminClient(),",
+        "  set GET(_fn: () => unknown) {},",
+        "  POST: () => 2",
+        "}",
+      ].join("\n"),
+    );
     write(outside, "secret/route.ts", '"use server";\nexport const leak = "service_role";\n');
     mkdirSync(join(root, "app/api/linked"), { recursive: true });
     symlinkSync(join(outside, "secret/route.ts"), join(root, "app/api/linked/route.ts"));
@@ -1008,6 +1045,12 @@ describe("H10/M2/M3: source discovery", () => {
     expect(resolveSourceHint(sources, { id: "d8p", method: "POST", path: "/api/ts-shapes/computed-static" })).toBe("app/api/ts-shapes/computed-static/route.ts:3");
     expect(resolveSourceHint(sources, { id: "d9g", method: "GET", path: "/api/ts-shapes/computed-before" })).toBe("app/api/ts-shapes/computed-before/route.ts:2");
     expect(resolveSourceHint(sources, { id: "d9p", method: "POST", path: "/api/ts-shapes/computed-before" })).toBe("app/api/ts-shapes/computed-before/route.ts:5");
+    expect(resolveSourceHint(sources, { id: "d10g", method: "GET", path: "/api/ts-shapes/getter-computed-setter" })).toBe("app/api/ts-shapes/getter-computed-setter/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d10p", method: "POST", path: "/api/ts-shapes/getter-computed-setter" })).toBe("app/api/ts-shapes/getter-computed-setter/route.ts:6");
+    expect(resolveSourceHint(sources, { id: "d11g", method: "GET", path: "/api/ts-shapes/getter-plain-setter" })).toBe("app/api/ts-shapes/getter-plain-setter/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d11p", method: "POST", path: "/api/ts-shapes/getter-plain-setter" })).toBe("app/api/ts-shapes/getter-plain-setter/route.ts:6");
+    expect(resolveSourceHint(sources, { id: "d12g", method: "GET", path: "/api/ts-shapes/data-then-setter" })).toBe("app/api/ts-shapes/data-then-setter/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "d12p", method: "POST", path: "/api/ts-shapes/data-then-setter" })).toBe("app/api/ts-shapes/data-then-setter/route.ts:4");
   });
 
   test("H10/M3: a deeply nested file that overflows ts.createSourceFile is skipped cleanly in discover and live CLI verify", async () => {
