@@ -199,7 +199,7 @@ export class HedateruOracleEngine {
       // 1. The victim plants a canary-bearing resource.
       const seedVars = { canary: victimCanary, victimTenant: victim.tenantId ?? "", resourceId: "" };
       const seeded = await send(victim, target.seed.method, fill(target.seed.path, seedVars, true), fillDeep(target.seed.body, seedVars));
-      if (!seeded.ok || seeded.status >= 300) {
+      if (!seeded.ok || seeded.status < 200 || seeded.status >= 300) {
         fail("victim-seed", seeded.ok ? `seed returned HTTP ${seeded.status}` : seeded.reason);
         continue;
       }
@@ -207,6 +207,10 @@ export class HedateruOracleEngine {
       const needsId = JSON.stringify([target.path, target.body, target.writePayload, target.verifyPath]).includes("{resourceId}");
       if (needsId && resourceId === null) {
         fail("victim-seed", "seed response has no resource id");
+        continue;
+      }
+      if (needsId && resourceId !== null && idCarriesCanary(resourceId, victimCanary, attackerCanary)) {
+        fail("victim-seed", "seed resource id contains a canary");
         continue;
       }
       // {canary} never reaches a read request: the parser rejects it outside seed and writePayload.
@@ -225,7 +229,7 @@ export class HedateruOracleEngine {
       const klass = probeClassOf(target);
       const controlPath = klass === "write" ? fill(target.verifyPath!, vars, true) : path;
       const control = await send(victim, klass === "write" ? "GET" : target.method, controlPath, klass === "write" ? undefined : body);
-      if (!control.ok || !this.#matcher(victimCanary, control.response)) {
+      if (!control.ok || control.status < 200 || control.status >= 300 || !this.#matcher(victimCanary, control.response)) {
         fail("victim-control", control.ok ? `victim could not read its own canary (HTTP ${control.status})` : control.reason);
         continue;
       }
@@ -315,14 +319,19 @@ export class HedateruOracleEngine {
    * nor the attacker's state, or a throttled/failed attacker request, proves nothing.
    */
   #judgeWrite(method: HttpMethod, attempt: Received, readback: Received, victimCanary: string, attackerCanary: string): WriteVerdict {
-    const victimSeen = readback.status < 300 && this.#matcher(victimCanary, readback.response) !== null;
+    const victimSeen = readback.status >= 200 && readback.status < 300 && this.#matcher(victimCanary, readback.response) !== null;
     const attackerFailed = inconclusive(attempt.status);
     if (method === "DELETE") {
-      if (isAbsent(readback.status)) return { kind: "leak", match: { location: "absent", depth: null } };
+      if (isAbsent(readback.status)) {
+        if (this.#matcher(victimCanary, readback.response) !== null) {
+          return { kind: "incomplete", reason: `victim readback returned HTTP ${readback.status} while still carrying the victim canary` };
+        }
+        return { kind: "leak", match: { location: "absent", depth: null } };
+      }
       if (victimSeen) return attackerFailed ? { kind: "incomplete", reason: `attacker request returned HTTP ${attempt.status}` } : { kind: "clean" };
       return { kind: "incomplete", reason: `victim readback returned HTTP ${readback.status} without the victim canary or an explicit 404/410` };
     }
-    if (readback.status >= 300) return { kind: "incomplete", reason: `victim readback returned HTTP ${readback.status}` };
+    if (readback.status < 200 || readback.status >= 300) return { kind: "incomplete", reason: `victim readback returned HTTP ${readback.status}` };
     const written = this.#matcher(attackerCanary, readback.response);
     if (written) return { kind: "leak", match: written };
     if (!victimSeen) return { kind: "incomplete", reason: "victim readback shows neither the victim nor the attacker canary" };
@@ -330,14 +339,31 @@ export class HedateruOracleEngine {
   }
 }
 
+const ALLOWED_MEDIA_TYPES = new Set([
+  "application/json",
+  "application/problem+json",
+  "application/ld+json",
+  "application/xml",
+  "application/octet-stream",
+  "text/plain",
+  "text/html",
+  "text/csv",
+  "text/xml",
+]);
+
 function redactedResponse(sent: Received): Witness["response"] {
   const h = sent.response.headers;
-  const mediaType = (h["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+  const rawType = (h["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+  let mediaType: string | null = null;
+  if (rawType.length > 0) {
+    if (ALLOWED_MEDIA_TYPES.has(rawType)) mediaType = rawType;
+    else if (/^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/.test(rawType)) mediaType = "other";
+  }
   const cacheControl = (h["cache-control"] ?? "").toLowerCase();
   const vary = (h["vary"] ?? "").toLowerCase().split(",").map((v) => v.trim());
   return {
     status: sent.status,
-    mediaType: /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/.test(mediaType) ? mediaType : null,
+    mediaType,
     sharedCacheable: /\b(?:public|s-maxage)\b/.test(cacheControl) && !/\b(?:private|no-store)\b/.test(cacheControl),
     varyIncludesCookieOrAuth: vary.some((v) => v === "cookie" || v === "authorization" || v === "*"),
   };
@@ -396,6 +422,21 @@ function fillDeep(value: unknown, vars: TemplateVars): unknown {
   if (Array.isArray(value)) return value.map((v) => fillDeep(v, vars));
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fillDeep(v, vars)]));
   return value;
+}
+
+function idCarriesCanary(resourceId: string, victimCanary: string, attackerCanary: string): boolean {
+  let decoded = resourceId;
+  try {
+    decoded = decodeURIComponent(resourceId);
+  } catch {
+    // keep raw string if percent-encoding is malformed
+  }
+  return (
+    resourceId.includes(victimCanary) ||
+    resourceId.includes(attackerCanary) ||
+    decoded.includes(victimCanary) ||
+    decoded.includes(attackerCanary)
+  );
 }
 
 function readId(body: string, field: string): string | null {

@@ -281,6 +281,27 @@ describe("H3: 429 and 5xx on a probe are incomplete, never clean", () => {
     expect(report.rootCauses.map((r) => r.code).sort()).toEqual(["CROSS_TENANT_READ_LEAK", "UNAUTH_READ_LEAK"]);
     expect(exitCodeOf(report)).toBe(1);
   });
+
+  test("H3: a victim control answering 503 with the canary echoed keeps prior leaks remaining", async () => {
+    let brokenControl = false;
+    let doc = "";
+    const app = await stub((req) => {
+      if (req.path === "/seed") return (doc = JSON.parse(req.body).title), json(201, { id: "r1" });
+      if (brokenControl) return json(503, { error: doc });
+      return json(200, { title: doc });
+    });
+    const engine = new HedateruOracleEngine();
+    const first = await engine.verify({ baseUrl: app.url, config: config(readTarget()) });
+    const ids = first.rootCauses.map((r) => r.id).sort();
+    expect(ids).toHaveLength(2);
+    brokenControl = true;
+    const second = await engine.verify({ baseUrl: app.url, config: config(readTarget()) });
+    expect(second.partial).toBe(true);
+    expect(second.incomplete[0]?.variant).toBe("victim-control");
+    expect(second.delta!.fixed).toEqual([]);
+    expect([...second.delta!.remaining].sort()).toEqual(ids);
+    expect(exitCodeOf(second)).toBe(3);
+  });
 });
 
 // ---------- H4 / H5 / H6 ----------
@@ -334,6 +355,57 @@ describe("H4/H5/H6: the config boundary", () => {
     const app = await docApp();
     await expect(new HedateruOracleEngine().verify({ baseUrl: app.url, config: config(readTarget({ method: "DELETE" })) })).rejects.toThrow("DELETE probe");
     expect(app.requests).toHaveLength(0);
+  });
+
+  test("H4: a seed id carrying the victim canary is marked incomplete so {resourceId} echoes cannot false-positive", async () => {
+    let doc = "";
+    const app = await stub((req) => {
+      if (req.path === "/seed") return (doc = JSON.parse(req.body).title), json(201, { id: doc });
+      if (req.who === "victim") return json(200, { title: doc });
+      return json(403, { error: `denied for ${req.path}` });
+    });
+    const report = await new HedateruOracleEngine().verify({ baseUrl: app.url, config: config(readTarget()) });
+    expect(report.rootCauses).toEqual([]);
+    expect(report.incomplete).toEqual([{ targetId: "doc", variant: "victim-seed", reason: "seed resource id contains a canary" }]);
+    expect(exitCodeOf(report)).toBe(3);
+    expect(app.requests).toHaveLength(1); // stopped right after seed
+  });
+
+  test("H5: Content-Type does not distinguish identical credentials, and anon cannot hold credentials", () => {
+    const withCt = {
+      principals: {
+        ...PRINCIPALS,
+        victim: { ...PRINCIPALS.victim, headers: { "Content-Type": "application/json" } },
+      },
+      targets: [readTarget({ method: "POST" })],
+    };
+    const sameCookieWithCt = {
+      principals: {
+        ...withCt.principals,
+        attacker: { ...PRINCIPALS.attacker, cookies: { s: "victim" } },
+      },
+      targets: [readTarget({ method: "POST" })],
+    };
+    expect(errorsOf(sameCookieWithCt)).toContain("principals: victim and attacker must use different credentials");
+
+    const onlyContentType = {
+      principals: {
+        ...PRINCIPALS,
+        attacker: { id: "attacker", role: "attacker", tenantId: "t_b", headers: { "Content-Type": "application/json" }, cookies: {} },
+      },
+      targets: [readTarget()],
+    };
+    expect(errorsOf(onlyContentType)).toContain("principals.attacker: needs headers or cookies that authenticate it");
+
+    for (const anonBad of [
+      { id: "anon", role: "anon", tenantId: null, headers: {}, cookies: { s: "victim" } },
+      { id: "anon", role: "anon", tenantId: null, headers: { Authorization: "Bearer victim" }, cookies: {} },
+      { id: "anon", role: "anon", tenantId: null, headers: { Authorization: "   " }, cookies: {} },
+    ]) {
+      expect(errorsOf({ principals: { ...PRINCIPALS, anon: anonBad }, targets: [readTarget()] })).toContain(
+        "principals.anon: anonymous principal cannot send cookies or credential headers",
+      );
+    }
   });
 });
 
@@ -400,6 +472,22 @@ describe("H7: a write readback must show positive evidence", () => {
     expect(report.partial).toBe(false);
     expect(exitCodeOf(report)).toBe(0);
   });
+
+  test("H7: a 404 readback after a refused DELETE that still carries the victim canary is never a delete leak", async () => {
+    for (const controlStatus of [200, 404]) {
+      let attacked = false;
+      let doc = "";
+      const app = await stub((req) => {
+        if (req.path === "/seed") return (doc = JSON.parse(req.body).title), json(201, { id: "r1" });
+        if (req.method === "DELETE") return (attacked = true), json(403, { error: "forbidden" });
+        return attacked ? json(404, { stillHere: doc }) : json(controlStatus, { title: doc });
+      });
+      const report = await new HedateruOracleEngine().verify({ baseUrl: app.url, config: config(deleteTarget) });
+      expect(report.rootCauses).toEqual([]);
+      expect(report.partial).toBe(true);
+      expect(exitCodeOf(report)).toBe(3);
+    }
+  });
 });
 
 // ---------- H8 / H9 ----------
@@ -449,6 +537,23 @@ describe("H8/H9: matching decodes JSON, and witnesses stay redacted", () => {
     expect(JSON.stringify(report)).not.toContain("secrethdr");
     expect(JSON.stringify(report)).not.toContain(CANARY_PREFIX);
   });
+
+  test("H9: non-allowlisted Content-Type subtypes never leak a canary or secret into mediaType", async () => {
+    const app = await docApp((_req, doc) => ({ status: 200, headers: { "content-type": `application/${doc}; x=secret` }, body: doc }));
+    const report = await new HedateruOracleEngine().verify({ baseUrl: app.url, config: config(readTarget()) });
+    expect(report.rootCauses[0]!.witness.response.mediaType).toBe("other");
+    expect(JSON.stringify(report)).not.toContain(CANARY_PREFIX);
+    expect(JSON.stringify(report).toLowerCase()).not.toContain("secret");
+  });
+
+  test("N2: findCanary traverses deeply nested JSON without throwing RangeError", () => {
+    const cleanDeep = `${"[".repeat(10000)}"ok"${"]".repeat(10000)}`;
+    expect(cleanDeep.length).toBe(20004);
+    expect(findCanary(c, { body: cleanDeep, headers: {} })).toBeNull();
+
+    const leakyDeep = `${"[".repeat(9999)}${JSON.stringify(c)}${"]".repeat(9999)}`;
+    expect(findCanary(c, { body: leakyDeep, headers: {} })).toEqual({ location: "json-value", depth: 9999 });
+  });
 });
 
 // ---------- H10 / M2 / M3 ----------
@@ -481,6 +586,38 @@ describe("H10/M2/M3: source discovery", () => {
         "",
         "export async function DELETE(req: Request) {",
         "  return Response.json({ ok: true });",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/helper-after/route.ts",
+      [
+        "export async function GET(_req: Request, { params }: { params: { id: string } }) {",
+        "  return Response.json({ ok: Boolean(params.id) });",
+        "}",
+        "function unusedHelper() {",
+        "  return createAdminClient();",
+        "}",
+        "export const POST = withAuth(async () => {",
+        "  return Response.json({ ok: true });",
+        "})",
+        "function trailingHelper() {",
+        "  return createAdminClient();",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/multiline-ret/route.ts",
+      [
+        "export async function GET(",
+        "  _req: Request,",
+        "  { params }: { params: { id: string } }",
+        "): Promise<",
+        "  Response",
+        "> {",
+        "  return createAdminClient();",
         "}",
       ].join("\n"),
     );
@@ -530,6 +667,9 @@ describe("H10/M2/M3: source discovery", () => {
     expect(resolveSourceHint(sources, { id: "i", method: "PATCH", path: "/api/items/{resourceId}" })).toBe("app/api/items/[id]/route.ts:7");
     expect(resolveSourceHint(sources, { id: "i", method: "DELETE", path: "/api/items/{resourceId}" })).toBe("app/api/items/[id]/route.ts:10");
     expect(resolveSourceHint(sources, { id: "i", method: "PUT", path: "/api/items/{resourceId}" })).toBeNull();
+    expect(resolveSourceHint(sources, { id: "h", method: "GET", path: "/api/helper-after" })).toBe("app/api/helper-after/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "h", method: "POST", path: "/api/helper-after" })).toBe("app/api/helper-after/route.ts:7");
+    expect(resolveSourceHint(sources, { id: "m", method: "GET", path: "/api/multiline-ret" })).toBe("app/api/multiline-ret/route.ts:7");
   });
 });
 
@@ -655,6 +795,31 @@ describe("H11: MCP framing is bounded and recovers", () => {
     expect(unknown.error).toEqual({ code: -32602, message: "Unknown tool" });
     await mcp.close();
   });
+
+  test("H11: an unterminated malformed Content-Length still delivers an immediate ping frame or line", async () => {
+    for (const next of [frame(ping(2)), `${JSON.stringify(ping(3))}\n`, JSON.stringify(ping(4))]) {
+      const replies = await exchange("Content-Length: nope\r\n", next);
+      expect(replies.map((r) => r.error?.code ?? r.id)).toEqual([-32700, typeof next === "string" && next.includes("Content-Length") ? 2 : next.includes('"id":3') ? 3 : 4]);
+    }
+    const falseBodyNewline = await exchange('Content-Length: -5\r\n\r\n{"note":"Content-Length: 5"}\n', frame(ping(7)));
+    expect(falseBodyNewline.map((r) => r.error?.code ?? r.id)).toEqual([-32700, 7]);
+  });
+
+  test("H11: exact MAX_HEADER_BYTES acceptance is invariant to chunk splits", async () => {
+    const body = JSON.stringify(ping(5));
+    const prefix = `Content-Length: ${Buffer.byteLength(body)}\r\nX-Pad: `;
+    const exact = `${prefix}${"a".repeat(MAX_HEADER_BYTES - prefix.length)}\r\n\r\n${body}`;
+    expect(exact.indexOf("\r\n\r\n")).toBe(MAX_HEADER_BYTES);
+    for (const splitAt of [64, MAX_HEADER_BYTES, MAX_HEADER_BYTES + 1, MAX_HEADER_BYTES + 3, MAX_HEADER_BYTES + 4]) {
+      const replies = await exchange(exact.slice(0, splitAt), exact.slice(splitAt));
+      expect(replies).toEqual([{ jsonrpc: "2.0", id: 5, result: {} }]);
+    }
+    const over = `${prefix}${"a".repeat(MAX_HEADER_BYTES + 1 - prefix.length)}\r\n\r\n${body}`;
+    for (const splitAt of [64, MAX_HEADER_BYTES + 1, MAX_HEADER_BYTES + 4]) {
+      const replies = await exchange(over.slice(0, splitAt), over.slice(splitAt));
+      expect(replies.map((r) => r.error?.code)).toEqual([-32700]);
+    }
+  });
 });
 
 // ---------- M1 ----------
@@ -760,6 +925,45 @@ describe("M4/M5/M6: bounded, canonical, non-echoing input", () => {
     const res = await runCli(["feedback", "pack", file("contradiction.json", JSON.stringify(contradictions[0]))]);
     expect(res.code).toBe(2);
     expect(res.stderr).toContain("summary.errorCount does not match rootCauses");
+  });
+
+  test("M4/M5: an oversized or duplicate hybrid with escaped \\u0073chema and report fields is refused", async () => {
+    const hybrid = { ...report, schema: "ofp/1", pad: "x".repeat(4300) };
+    const rawHybrid = JSON.stringify(hybrid).replace('"schema":', '"\\u0073chema":"bad","\\u0073chema":');
+    expect(Buffer.byteLength(rawHybrid, "utf8")).toBeGreaterThan(OFP_MAX_BYTES);
+    expect(packHedateruOfp(hybrid).ok).toBe(false);
+    expect((await runCli(["feedback", "pack", file("hybrid-over.json", rawHybrid)])).code).toBe(2);
+
+    const shortHybrid = JSON.stringify({ ...report, schema: "ofp/1" }).replace('"schema":', '"\\u0073chema":');
+    expect((await runCli(["feedback", "pack", file("hybrid-short.json", shortHybrid)])).code).toBe(2);
+  });
+
+  test("N1: feedback pack JSON output always fits 4096 bytes and round-trips on re-input (12 targets / 24 leaks)", async () => {
+    const methods = ["GET", "POST", "PUT", "PATCH"] as const;
+    const layers = ["app-server-action", "api-route", "storage"] as const;
+    const causes = Array.from({ length: 24 }, (_, i) => ({
+      ...report.rootCauses[0]!,
+      id: `CROSS_TENANT_READ_LEAK:t${i}:000000${String(i).padStart(2, "0")}`,
+      code: (i % 2 === 0 ? "CROSS_TENANT_READ_LEAK" : "UNAUTH_READ_LEAK") as VerifyReport["rootCauses"][number]["code"],
+      target: { id: `t${Math.floor(i / 2)}`, method: methods[i % methods.length]!, path: `/api/t${i}`, layer: layers[Math.floor(i / 8)]! },
+      witness: {
+        ...report.rootCauses[0]!.witness,
+        principal: (i % 2 === 0 ? (i % 4 === 0 ? "attacker" : "attacker+spoof") : "anon") as "attacker" | "attacker+spoof" | "anon",
+      },
+    }));
+    const bigReport: VerifyReport = {
+      ...report,
+      partial: false,
+      summary: { errorCount: 24, incompleteCount: 0, checksRun: 36 },
+      rootCauses: causes,
+      incomplete: [],
+    };
+    const packed = await runCli(["feedback", "pack", file("report24.json", JSON.stringify(bigReport))]);
+    expect(packed.code).toBe(0);
+    expect(Buffer.byteLength(packed.stdout, "utf8")).toBeLessThanOrEqual(OFP_MAX_BYTES);
+    const reinput = await runCli(["feedback", "pack", file("reinput24.json", packed.stdout)]);
+    expect(reinput.code).toBe(0);
+    expect(JSON.parse(reinput.stdout)).toEqual(JSON.parse(packed.stdout));
   });
 });
 

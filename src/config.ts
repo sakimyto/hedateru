@@ -12,6 +12,37 @@ const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const MAX_TARGETS = 64;
 const CANARY = "{canary}";
+/** Negotiation and transport headers never authenticate a principal or override POST content-type identity. */
+const NON_CREDENTIAL_HEADERS = new Set([
+  "accept",
+  "accept-charset",
+  "accept-encoding",
+  "accept-language",
+  "cache-control",
+  "connection",
+  "content-encoding",
+  "content-language",
+  "content-length",
+  "content-type",
+  "host",
+  "if-match",
+  "if-modified-since",
+  "if-none-match",
+  "if-range",
+  "if-unmodified-since",
+  "keep-alive",
+  "origin",
+  "pragma",
+  "range",
+  "referer",
+  "te",
+  "upgrade-insecure-requests",
+  "user-agent",
+]);
+const isCredentialHeaderName = (name: string) => {
+  const lower = name.toLowerCase();
+  return !NON_CREDENTIAL_HEADERS.has(lower) && !lower.startsWith("sec-");
+};
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
@@ -40,12 +71,22 @@ export function effectiveHeaders(p: Pick<PrincipalSpec, "headers" | "cookies">):
   return headers;
 }
 
-/** Credentials compared as a server sees them: the effective headers, cookie pairs and order ignored. */
-function credentialKey(p: PrincipalSpec): string {
-  const entries = Object.entries(effectiveHeaders(p)).map(([k, v]) =>
-    k === "cookie" ? [k, v.split(";").map((c) => c.trim()).filter(Boolean).sort().join("; ")] : [k, v.trim()],
-  );
-  return JSON.stringify(entries.sort((a, b) => (a[0]! < b[0]! ? -1 : 1)));
+/** Only credential headers/cookies count toward identity, with cookie pairs normalized and deduplicated. */
+function credentialEntries(p: Pick<PrincipalSpec, "headers" | "cookies">): [string, string][] {
+  const entries: [string, string][] = [];
+  for (const [k, v] of Object.entries(effectiveHeaders(p))) {
+    if (!isCredentialHeaderName(k)) continue;
+    const normalized =
+      k === "cookie"
+        ? [...new Set(v.split(";").map((c) => c.trim()).filter(Boolean))].sort().join("; ")
+        : v.trim();
+    if (normalized.length > 0) entries.push([k, normalized]);
+  }
+  return entries.sort((a, b) => (a[0]! < b[0]! ? -1 : 1));
+}
+
+function credentialKey(p: Pick<PrincipalSpec, "headers" | "cookies">): string {
+  return JSON.stringify(credentialEntries(p));
 }
 
 export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
@@ -88,7 +129,11 @@ export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
     const tenantId = role === "anon" ? (v.tenantId === undefined || v.tenantId === null ? null : err(`${where}.tenantId: must be null`)) : str(v.tenantId, `${where}.tenantId`);
     const headers = record(v.headers, `${where}.headers`, HEADER_NAME);
     const cookies = record(v.cookies, `${where}.cookies`, HEADER_NAME);
-    if (role !== "anon" && !Object.keys(headers).length && !Object.keys(cookies).length) err(`${where}: needs headers or cookies that authenticate it`);
+    const credCount = credentialEntries({ headers, cookies }).length;
+    if (role === "anon" && (Object.keys(cookies).length > 0 || Object.keys(headers).some(isCredentialHeaderName))) {
+      err(`${where}: anonymous principal cannot send cookies or credential headers`);
+    }
+    if (role !== "anon" && credCount === 0) err(`${where}: needs headers or cookies that authenticate it`);
     return id === undefined || tenantId === undefined ? undefined : { id, role, tenantId, headers, cookies };
   };
 

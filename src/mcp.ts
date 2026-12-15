@@ -48,6 +48,7 @@ export type FrameEvent = { readonly kind: "message"; readonly framing: Framing; 
 
 const HEADER_START = /^\s*content-(?:length|type)\s*:/i;
 const HEADER_TOKEN = /content-length\s*:/i;
+const HEADER_LINE = /^\s*([A-Za-z-]+)\s*:\s*(.*?)\s*$/;
 
 /**
  * Splits a byte stream into JSON-RPC messages with bounded memory. A bad or oversized frame
@@ -60,16 +61,52 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
   /** After a framing error, until the next good frame: a header candidate that fails is skipped silently. */
   let recovering = false;
 
+  const isValidContentLengthValue = (raw: string) => /^\d{1,10}$/.test(raw) && Number(raw) <= MAX_MESSAGE_BYTES;
+
   const contentLength = (header: string): number | null => {
     let length: number | null = null;
     for (const line of header.split("\r\n")) {
-      const m = /^\s*([A-Za-z-]+)\s*:\s*(.*?)\s*$/.exec(line);
+      const m = HEADER_LINE.exec(line);
       if (!m) return null;
       if (m[1]!.toLowerCase() !== "content-length") continue;
-      if (length !== null || !/^\d{1,10}$/.test(m[2]!)) return null;
+      if (length !== null || !isValidContentLengthValue(m[2]!)) return null;
       length = Number(m[2]);
     }
     return length;
+  };
+
+  /**
+   * Detect an unterminated malformed header line immediately followed by a new header or JSON body
+   * (e.g. `Content-Length: nope\r\nContent-Length: 40\r\n\r\n...` or `Content-Length: nope\n{...}`).
+   * Returns the byte offset of the recovery boundary when found.
+   */
+  const unterminatedBoundary = (atEof: boolean): number | null => {
+    const cap = Math.min(buffer.length, MAX_HEADER_BYTES + 4);
+    let offset = 0;
+    let lineIndex = 0;
+    let sawBadLength = false;
+    while (offset < cap) {
+      const nl = buffer.indexOf(0x0a, offset);
+      if (nl < 0 || nl >= cap) {
+        if (lineIndex > 0) {
+          const rest = buffer.subarray(offset, cap).toString("latin1");
+          if (/^\s*[\[{]/.test(rest) || (atEof && rest.trim().length > 0 && !HEADER_LINE.test(rest))) return offset;
+        }
+        return null;
+      }
+      const lineEnd = nl > offset && buffer[nl - 1] === 0x0d ? nl - 1 : nl;
+      const line = buffer.subarray(offset, lineEnd).toString("latin1");
+      if (line.length === 0) return null; // normal header block blank line (\r\n\r\n or \n\n)
+      const parsed = HEADER_LINE.exec(line);
+      if (!parsed) return lineIndex > 0 ? offset : null;
+      if (lineIndex > 0 && sawBadLength && HEADER_START.test(line)) return offset;
+      if (parsed[1]!.toLowerCase() === "content-length" && !isValidContentLengthValue(parsed[2]!)) {
+        sawBadLength = true;
+      }
+      offset = nl + 1;
+      lineIndex++;
+    }
+    return null;
   };
 
   const fail = (framing: Framing, drop: number, token: number) => {
@@ -81,7 +118,7 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
     recovering = true;
   };
 
-  const drain = () => {
+  const drain = (atEof = false) => {
     for (;;) {
       if (resync === "content-length") {
         const at = buffer.toString("latin1").search(HEADER_TOKEN);
@@ -101,10 +138,18 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
         resync = null;
       }
       if (!buffer.length) return;
-      const start = HEADER_START.exec(buffer.subarray(0, 64).toString("latin1"));
+      const start = HEADER_START.exec(buffer.subarray(0, 128).toString("latin1"));
       if (start) {
+        const dropTo = unterminatedBoundary(atEof);
+        if (dropTo !== null) {
+          if (!recovering) emit({ kind: "error", framing: "content-length" });
+          buffer = buffer.subarray(dropTo);
+          recovering = true;
+          continue;
+        }
+        // Only the first (MAX_HEADER_BYTES + 4) bytes can host a header <= MAX_HEADER_BYTES ending in "\r\n\r\n".
         const end = buffer.indexOf("\r\n\r\n");
-        if (end < 0 ? buffer.length > MAX_HEADER_BYTES : end > MAX_HEADER_BYTES) {
+        if (end < 0 ? buffer.length >= MAX_HEADER_BYTES + 4 : end > MAX_HEADER_BYTES) {
           fail("content-length", start[0].length, start[0].length);
           continue;
         }
@@ -139,9 +184,10 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
   return {
     push(chunk) {
       buffer = Buffer.concat([buffer, chunk]);
-      drain();
+      drain(false);
     },
     end() {
+      drain(true);
       const rest = buffer.toString("utf8").trim();
       buffer = Buffer.alloc(0);
       if (!rest || resync) return;

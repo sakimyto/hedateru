@@ -21,7 +21,7 @@ export interface DiscoveredSource {
   readonly kind: "route-handler" | "server-action";
   /** `/api/...` for route handlers, null for Server Actions. */
   readonly routePath: string | null;
-  readonly exports: readonly { readonly name: string; readonly line: number }[];
+  readonly exports: readonly { readonly name: string; readonly line: number; readonly endLine?: number }[];
   readonly hints: readonly SourceHint[];
 }
 
@@ -85,21 +85,22 @@ export function discoverProjectSources(rootDir: string): DiscoveredSource[] {
     const isAction = !route && (hasUseServerDirective(text) || ACTION_PATH.test(file));
     if (!route && !isAction) continue;
     const lines = text.split("\n");
-    const exports: { name: string; line: number }[] = [];
+    const exports: { name: string; line: number; endLine: number }[] = [];
     const hints: SourceHint[] = [];
     const hint = (kind: SourceHintKind, index: number) => hints.push({ kind, line: index + 1, sourceHint: `${file}:${index + 1}` });
     lines.forEach((line, i) => {
       const exported = EXPORT.exec(line);
-      if (exported) exports.push({ name: exported[1]!, line: i + 1 });
+      if (exported) exports.push({ name: exported[1]!, line: i + 1, endLine: exportBlockEnd(lines, i) });
       for (const [kind, pattern] of LINE_HINTS) if (pattern.test(line)) hint(kind, i);
     });
-    // A query with no tenant scope, judged per block: the module prologue, then each export up to the next.
-    const starts = [0, ...exports.map((e) => e.line - 1)];
-    starts.forEach((start, b) => {
-      const block = lines.slice(start, starts[b + 1] ?? lines.length);
+    // A query with no tenant scope, judged per isolated block: module prologue and each export's true brace range.
+    const checkScope = (startIdx: number, endExclusive: number) => {
+      const block = lines.slice(startIdx, endExclusive);
       const firstQuery = block.findIndex((line) => QUERY.test(line));
-      if (firstQuery >= 0 && !block.some((line) => TENANT_SCOPE.test(line))) hint("missing-tenant-filter", start + firstQuery);
-    });
+      if (firstQuery >= 0 && !block.some((line) => TENANT_SCOPE.test(line))) hint("missing-tenant-filter", startIdx + firstQuery);
+    };
+    checkScope(0, exports[0] ? exports[0].line - 1 : lines.length);
+    for (const exp of exports) checkScope(exp.line - 1, exp.endLine);
     hints.sort((a, b) => a.line - b.line);
     found.push({
       file,
@@ -131,11 +132,133 @@ export function resolveSourceHint(sources: readonly DiscoveredSource[], target: 
   return null;
 }
 
-/** A hint inside exactly this export's block, else the export line itself. */
-function pickLine(source: DiscoveredSource, handler: { readonly name: string; readonly line: number }): string {
-  const next = source.exports.find((e) => e.line > handler.line)?.line ?? Infinity;
-  const inside = source.hints.find((h) => h.line >= handler.line && h.line < next);
+/** A hint inside exactly this export's brace block, else the export line itself. */
+function pickLine(source: DiscoveredSource, handler: { readonly name: string; readonly line: number; readonly endLine?: number }): string {
+  const nextExport = source.exports.find((e) => e.line > handler.line)?.line ?? Infinity;
+  const end = handler.endLine !== undefined ? Math.min(handler.endLine, nextExport - 1) : nextExport - 1;
+  const inside = source.hints.find((h) => h.line >= handler.line && h.line <= end);
   return inside?.sourceHint ?? `${source.file}:${handler.line}`;
+}
+
+/** 1-based inclusive end line of an export starting at `startIndex` (0-based), ignoring strings/comments. */
+function exportBlockEnd(lines: readonly string[], startIndex: number): number {
+  const isFunctionDecl = /^\s*export\s+(?:default\s+)?(?:async\s+)?function\b/.test(lines[startIndex]!);
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let sawBodyBlock = false;
+  let sawCallableKeyword = false;
+  let sawCallBody = false;
+  let justClosedTopBrace = false;
+  let inBlockComment = false;
+  let quote: "'" | '"' | null = null;
+  let inTemplate = false;
+  const templateBraceDepths: number[] = [];
+
+  for (let lineIdx = startIndex; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
+    if (lineIdx > startIndex && !inBlockComment && !quote && !inTemplate && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      if (EXPORT.test(line)) return lineIdx;
+    }
+    let codeEnd = 0;
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i]!;
+      const next = line[i + 1];
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          i += 2;
+        } else i++;
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i++;
+        continue;
+      }
+      if (inTemplate) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === "$" && next === "{") {
+          templateBraceDepths.push(braceDepth);
+          braceDepth++;
+          inTemplate = false;
+          i += 2;
+          continue;
+        }
+        if (ch === "`") inTemplate = false;
+        i++;
+        continue;
+      }
+      if (ch === "/" && next === "/") break;
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        inTemplate = true;
+        i++;
+        continue;
+      }
+      if (!/\s/.test(ch)) codeEnd = i + 1;
+      if (!/\s/.test(ch) && ch !== "{" && justClosedTopBrace) return lineIdx + 1;
+      justClosedTopBrace = false;
+
+      if (!isFunctionDecl) {
+        if (ch === "=" && next === ">") sawCallableKeyword = true;
+        else if (line.startsWith("function", i) && !/[A-Za-z0-9_$]/.test(line[i - 1] ?? "") && !/[A-Za-z0-9_$]/.test(line[i + 8] ?? "")) {
+          sawCallableKeyword = true;
+        }
+      }
+
+      if (ch === "(") parenDepth++;
+      else if (ch === ")" && parenDepth > 0) parenDepth--;
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+      else if (ch === "{") {
+        if (!isFunctionDecl && sawCallableKeyword && braceDepth === 0) sawCallBody = true;
+        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) sawBodyBlock = true;
+        braceDepth++;
+      } else if (ch === "}" && braceDepth > 0) {
+        braceDepth--;
+        if (templateBraceDepths.length > 0 && braceDepth === templateBraceDepths[templateBraceDepths.length - 1]) {
+          templateBraceDepths.pop();
+          inTemplate = true;
+          i++;
+          continue;
+        }
+        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && sawBodyBlock) {
+          justClosedTopBrace = true;
+        }
+      } else if (ch === ";" && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        return lineIdx + 1;
+      }
+      i++;
+    }
+    if (!inBlockComment && !quote && !inTemplate && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      const nextLine = lines[lineIdx + 1];
+      if (justClosedTopBrace && (!nextLine || !/^\s*\{/.test(nextLine))) return lineIdx + 1;
+      if (!isFunctionDecl && sawCallBody) {
+        const trimmedCode = line.slice(0, codeEnd).trimEnd();
+        const continuesLine = /(?:=>|[=,:<?]|&&|\|\|)$/.test(trimmedCode);
+        if (!continuesLine && (!nextLine || !/^\s*[.{,?;]/.test(nextLine))) return lineIdx + 1;
+      }
+    }
+  }
+  return lines.length;
 }
 
 type SegmentKind = "static" | "dynamic" | "catch-all" | "optional-catch-all";

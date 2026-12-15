@@ -145,12 +145,19 @@ function feedback(args: readonly string[]): ExitCode {
   if (positionals[0] !== "pack") throw new UsageError("Expected: feedback pack <file>");
   expectPositionals(positionals, 2, "feedback pack <file>");
   const text = readTextFile(positionals[1]!, "input", MAX_REPORT_BYTES);
-  // Only a capsule has a "schema" key. It is checked on its raw text, so the 4096-byte cap and the
-  // canonical-form check run before any JSON.parse; a report is parsed under the 1 MiB cap.
-  const isCapsule = /"schema"\s*:/.test(text);
-  const packed = isCapsule ? parseHedateruOfp(text) : packHedateruOfp(parseJson(text, "input"));
+  // Inspect parsed top-level keys (decoding escapes like \u0073chema without misclassifying strings),
+  // then validate capsules strictly on the raw text under the 4096-byte canonical cap.
+  const parsedJson = parseJson(text, "input");
+  const isCapsule =
+    !!parsedJson &&
+    typeof parsedJson === "object" &&
+    !Array.isArray(parsedJson) &&
+    ["schema", "reproHash", "findings", "exitCode"].some((k) => Object.hasOwn(parsedJson, k));
+  const packed = isCapsule ? parseHedateruOfp(text) : packHedateruOfp(parsedJson);
   if (!packed.ok) throw new UsageError(`Invalid ${isCapsule ? "ofp/1 capsule" : "report"}:\n  ${packed.errors.join("\n  ")}`);
-  print(format, packed.value, () => prettyCapsule(packed.value));
+  // Emit compact JSON so feedback pack output stays within OFP_MAX_BYTES and always round-trips cleanly.
+  if (format === "json") process.stdout.write(`${JSON.stringify(packed.value)}\n`);
+  else process.stdout.write(`${prettyCapsule(packed.value)}\n`);
   return 0;
 }
 

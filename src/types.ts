@@ -119,7 +119,7 @@ export interface Witness {
   };
   readonly response: {
     readonly status: number;
-    /** `type/subtype` only, parameters dropped; null when absent or malformed. */
+    /** Allowlisted `type/subtype`, `"other"` for other syntactically valid MIME types, or null when absent/malformed. */
     readonly mediaType: string | null;
     /** Cache-Control allows a shared cache to store the response (public or s-maxage, not private/no-store). */
     readonly sharedCacheable: boolean;

@@ -40,7 +40,7 @@ export const findCanary: CanaryMatcher = (canary, response) => {
     isJson = false;
   }
   if (isJson) {
-    const hit = findInJson(parsed, canary, 0);
+    const hit = findInJson(parsed, canary);
     if (hit) return hit;
   }
   return response.body.includes(canary) ? { location: "text", depth: null } : null;
@@ -54,20 +54,28 @@ export function headerRoleOf(name: string): HeaderRole {
   return "other";
 }
 
-function findInJson(value: unknown, canary: string, depth: number): CanaryMatch | null {
-  if (typeof value === "string") return value.includes(canary) ? { location: "json-value", depth } : null;
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const hit = findInJson(item, canary, depth + 1);
-      if (hit) return hit;
+function findInJson(root: unknown, canary: string): CanaryMatch | null {
+  type Frame = { readonly kind: "value"; readonly value: unknown; readonly depth: number } | { readonly kind: "key"; readonly depth: number };
+  const stack: Frame[] = [{ kind: "value", value: root, depth: 0 }];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === "key") return { location: "json-key", depth: frame.depth };
+    const { value, depth } = frame;
+    if (typeof value === "string") {
+      if (value.includes(canary)) return { location: "json-value", depth };
+      continue;
     }
-    return null;
-  }
-  if (value && typeof value === "object") {
-    for (const [key, child] of Object.entries(value)) {
-      if (key.includes(canary)) return { location: "json-key", depth: depth + 1 };
-      const hit = findInJson(child, canary, depth + 1);
-      if (hit) return hit;
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i--) stack.push({ kind: "value", value: value[i], depth: depth + 1 });
+      continue;
+    }
+    if (value && typeof value === "object") {
+      const entries = Object.entries(value);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [key, child] = entries[i]!;
+        stack.push({ kind: "value", value: child, depth: depth + 1 });
+        if (key.includes(canary)) stack.push({ kind: "key", depth: depth + 1 });
+      }
     }
   }
   return null;

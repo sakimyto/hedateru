@@ -174,14 +174,23 @@ function scan(value: unknown, errors: string[]): void {
   for (const reason of reasons) errors.push(`capsule contains a ${reason}`);
 }
 
+const REPORT_TOP_KEYS = new Set(["tool", "version", "partial", "summary", "rootCauses", "incomplete", "delta"]);
+const SUMMARY_KEYS = new Set(["errorCount", "incompleteCount", "checksRun"]);
+
 /** Structural and internal consistency of a verify report: counts must agree with the lists they count. */
 function reportErrors(report: unknown): string[] {
-  const r = report as Partial<VerifyReport> | null;
-  if (!r || typeof r !== "object" || r.tool !== TOOL_NAME || r.version !== TOOL_VERSION) return ["input is not a hedateru verify report"];
-  const s = r.summary;
-  if (!s || typeof s !== "object" || !Array.isArray(r.rootCauses) || !Array.isArray(r.incomplete) || typeof r.partial !== "boolean") {
+  if (!report || typeof report !== "object" || Array.isArray(report)) return ["input is not a hedateru verify report"];
+  const r = report as Partial<VerifyReport> & Record<string, unknown>;
+  if (r.tool !== TOOL_NAME || r.version !== TOOL_VERSION) return ["input is not a hedateru verify report"];
+  if ("schema" in r || "protocol" in r || "reproHash" in r || "findings" in r || "exitCode" in r) {
+    return ["input mixes capsule and report fields"];
+  }
+  if (Object.keys(r).some((k) => !REPORT_TOP_KEYS.has(k))) return ["report: unknown top-level key"];
+  const s = r.summary as (VerifyReport["summary"] & Record<string, unknown>) | undefined;
+  if (!s || typeof s !== "object" || Array.isArray(s) || !Array.isArray(r.rootCauses) || !Array.isArray(r.incomplete) || typeof r.partial !== "boolean") {
     return ["input is not a hedateru verify report"];
   }
+  if (Object.keys(s).some((k) => !SUMMARY_KEYS.has(k))) return ["report: unknown summary key"];
   const errors: string[] = [];
   const counts = [s.errorCount, s.incompleteCount, s.checksRun];
   if (!counts.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)) errors.push("report: summary counts must be non-negative integers");
@@ -220,5 +229,10 @@ export function packHedateruOfp(report: unknown): Parsed<HedateruOfp> {
     summary: { errorCount: r.summary.errorCount, incompleteCount: r.summary.incompleteCount, checksRun: r.summary.checksRun },
     findings,
   } as const;
-  return parseHedateruOfp({ ...body, reproHash: computeHedateruReproHash(body) });
+  const packed = { ...body, reproHash: computeHedateruReproHash(body) };
+  // Ensure compact serialized JSON (with trailing newline when written by the CLI) fits OFP_MAX_BYTES.
+  if (Buffer.byteLength(`${JSON.stringify(packed)}\n`, "utf8") > OFP_MAX_BYTES) {
+    return { ok: false, errors: [`capsule exceeds ${OFP_MAX_BYTES} bytes`] };
+  }
+  return parseHedateruOfp(packed);
 }
