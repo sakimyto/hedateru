@@ -63,13 +63,17 @@ function expectPositionals(positionals: string[], count: number, what: string) {
   if (positionals.length !== count) throw new UsageError(`Expected ${what}`);
 }
 
-function readJsonFile(path: string, what: string, maxBytes: number): { text: string; value: unknown } {
+function readTextFile(path: string, what: string, maxBytes: number): string {
   const read = readBoundedFile(resolve(path), maxBytes);
   if (!read.ok) {
     throw new UsageError(read.reason === "too-large" ? `${what} file exceeds ${maxBytes} bytes` : read.reason === "not-a-file" ? `${what} is not a regular file` : `Cannot read the ${what} file`);
   }
+  return read.text;
+}
+
+function parseJson(text: string, what: string): unknown {
   try {
-    return { text: read.text, value: JSON.parse(read.text) };
+    return JSON.parse(text);
   } catch {
     throw new UsageError(`${what} file is not valid JSON`);
   }
@@ -87,7 +91,7 @@ async function verify(args: readonly string[]): Promise<ExitCode> {
   if (!baseUrl) throw new UsageError("<url> must be an http(s) URL with a host and no credentials");
   const configPath = flags.get("--config");
   if (!configPath) throw new UsageError("verify needs --config <file.json>");
-  const parsed = parseHedateruConfig(readJsonFile(configPath, "config", MAX_CONFIG_BYTES).value);
+  const parsed = parseHedateruConfig(parseJson(readTextFile(configPath, "config", MAX_CONFIG_BYTES), "config"));
   if (!parsed.ok) throw new UsageError(`Invalid config:\n  ${parsed.errors.join("\n  ")}`);
   const budgetFlag = flags.get("--budget");
   const budgetMs = budgetFlag === undefined ? DEFAULT_BUDGET_MS : Number(budgetFlag);
@@ -140,10 +144,11 @@ function feedback(args: readonly string[]): ExitCode {
   const format = formatOf(flags);
   if (positionals[0] !== "pack") throw new UsageError("Expected: feedback pack <file>");
   expectPositionals(positionals, 2, "feedback pack <file>");
-  const { text, value } = readJsonFile(positionals[1]!, "input", MAX_REPORT_BYTES);
-  const isCapsule = !!value && typeof value === "object" && "schema" in value;
-  // A capsule is checked on its raw text: size cap and canonical form apply to the bytes as sent.
-  const packed = isCapsule ? parseHedateruOfp(text) : packHedateruOfp(value);
+  const text = readTextFile(positionals[1]!, "input", MAX_REPORT_BYTES);
+  // Only a capsule has a "schema" key. It is checked on its raw text, so the 4096-byte cap and the
+  // canonical-form check run before any JSON.parse; a report is parsed under the 1 MiB cap.
+  const isCapsule = /"schema"\s*:/.test(text);
+  const packed = isCapsule ? parseHedateruOfp(text) : packHedateruOfp(parseJson(text, "input"));
   if (!packed.ok) throw new UsageError(`Invalid ${isCapsule ? "ofp/1 capsule" : "report"}:\n  ${packed.errors.join("\n  ")}`);
   print(format, packed.value, () => prettyCapsule(packed.value));
   return 0;

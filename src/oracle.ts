@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { createHash } from "node:crypto";
 import { canaryToken, findCanary, newRunSeed, type CanaryMatcher, type ObservedResponse } from "./canary.ts";
-import { isOriginRelativePath, parseHedateruConfig } from "./config.ts";
+import { effectiveHeaders, isOriginRelativePath, parseHedateruConfig } from "./config.ts";
 import { resolveSourceHint, type DiscoveredSource } from "./discover.ts";
 import {
   FIX_HINT,
@@ -355,11 +355,7 @@ async function sendRequest(
   // Credentials go to the target origin only: checked right before the request, never followed through a redirect.
   const url = sameOriginUrl(origin, path);
   if (!url) return { ok: false, reason: "refused: request would leave the target origin" };
-  const headers: Record<string, string> = { ...principal.headers, ...extra };
-  const cookie = Object.entries(principal.cookies)
-    .map(([k, v]) => `${k}=${v}`)
-    .join("; ");
-  if (cookie) headers.cookie = cookie;
+  const headers: Record<string, string> = { ...effectiveHeaders(principal), ...extra };
   if (body !== undefined) headers["content-type"] = "application/json";
   try {
     const response = await fetch(url, {
@@ -374,7 +370,7 @@ async function sendRequest(
     response.headers.forEach((value, name) => {
       observed[name.toLowerCase()] = value;
     });
-    return { ok: true, status: response.status, response: { body: text, headers: observed }, headerNames: Object.keys(headers).map((h) => h.toLowerCase()).sort() };
+    return { ok: true, status: response.status, response: { body: text, headers: observed }, headerNames: Object.keys(headers).sort() };
   } catch (error) {
     const name = error instanceof Error ? error.name : "";
     return { ok: false, reason: name === "TimeoutError" || name === "AbortError" ? `timeout after ${budgetMs}ms` : "network error" };

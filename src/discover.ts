@@ -131,11 +131,10 @@ export function resolveSourceHint(sources: readonly DiscoveredSource[], target: 
   return null;
 }
 
-/** A hint inside this export's block, else a module-level hint above every export, else the export line. Never another export's block. */
+/** A hint inside exactly this export's block, else the export line itself. */
 function pickLine(source: DiscoveredSource, handler: { readonly name: string; readonly line: number }): string {
   const next = source.exports.find((e) => e.line > handler.line)?.line ?? Infinity;
-  const firstExport = source.exports[0]?.line ?? Infinity;
-  const inside = source.hints.find((h) => h.line >= handler.line && h.line < next) ?? source.hints.find((h) => h.line < firstExport);
+  const inside = source.hints.find((h) => h.line >= handler.line && h.line < next);
   return inside?.sourceHint ?? `${source.file}:${handler.line}`;
 }
 

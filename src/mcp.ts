@@ -57,6 +57,8 @@ const HEADER_TOKEN = /content-length\s*:/i;
 export function createFrameReader(emit: (event: FrameEvent) => void): { push(chunk: Buffer): void; end(): void } {
   let buffer = Buffer.alloc(0);
   let resync: Framing | null = null;
+  /** After a framing error, until the next good frame: a header candidate that fails is skipped silently. */
+  let recovering = false;
 
   const contentLength = (header: string): number | null => {
     let length: number | null = null;
@@ -70,10 +72,13 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
     return length;
   };
 
-  const fail = (framing: Framing, drop: number) => {
-    emit({ kind: "error", framing });
+  const fail = (framing: Framing, drop: number, token: number) => {
+    // A false header inside a rejected body must not cost the real frame behind it: skip only its token.
+    if (recovering && framing === "content-length") drop = token;
+    else emit({ kind: "error", framing });
     buffer = buffer.subarray(drop);
     resync = framing;
+    recovering = true;
   };
 
   const drain = () => {
@@ -100,30 +105,34 @@ export function createFrameReader(emit: (event: FrameEvent) => void): { push(chu
       if (start) {
         const end = buffer.indexOf("\r\n\r\n");
         if (end < 0 ? buffer.length > MAX_HEADER_BYTES : end > MAX_HEADER_BYTES) {
-          fail("content-length", start[0].length);
+          fail("content-length", start[0].length, start[0].length);
           continue;
         }
         if (end < 0) return;
         const length = contentLength(buffer.subarray(0, end).toString("latin1"));
         if (length === null || length > MAX_MESSAGE_BYTES) {
-          fail("content-length", end + 4);
+          fail("content-length", end + 4, start[0].length);
           continue;
         }
         if (buffer.length < end + 4 + length) return;
         emit({ kind: "message", framing: "content-length", text: buffer.subarray(end + 4, end + 4 + length).toString("utf8") });
+        recovering = false;
         buffer = buffer.subarray(end + 4 + length);
         continue;
       }
       const newline = buffer.indexOf(0x0a);
       if (newline < 0 ? buffer.length > MAX_MESSAGE_BYTES : newline > MAX_MESSAGE_BYTES) {
-        if (newline < 0) fail("newline", buffer.length);
-        else fail("newline", 0);
+        if (newline < 0) fail("newline", buffer.length, 0);
+        else fail("newline", 0, 0);
         continue;
       }
       if (newline < 0) return;
       const line = buffer.subarray(0, newline).toString("utf8").trim();
       buffer = buffer.subarray(newline + 1);
-      if (line) emit({ kind: "message", framing: "newline", text: line });
+      if (line) {
+        emit({ kind: "message", framing: "newline", text: line });
+        recovering = false;
+      }
     }
   };
 

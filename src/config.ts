@@ -16,6 +16,9 @@ const CANARY = "{canary}";
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
 const mentionsCanary = (v: unknown) => v !== undefined && JSON.stringify(v).includes(CANARY);
+/** {canary} inside a string value: the only place a template is filled. Keys are sent as written. */
+const fillsCanary = (v: unknown): boolean =>
+  typeof v === "string" ? v.includes(CANARY) : Array.isArray(v) ? v.some(fillsCanary) : !!v && typeof v === "object" && Object.values(v).some(fillsCanary);
 
 /**
  * A request path that can only resolve on the base origin: starts with one "/", and holds no
@@ -25,12 +28,24 @@ export function isOriginRelativePath(path: string): boolean {
   return path.startsWith("/") && !path.startsWith("//") && !path.includes("\\") && !CONTROL_CHAR.test(path);
 }
 
-/** Credentials compared as a server sees them: header names case-folded, order ignored. */
+/** The credential headers a principal sends: names lowercased, `cookies` folded into one `cookie` header. */
+export function effectiveHeaders(p: Pick<PrincipalSpec, "headers" | "cookies">): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(p.headers)) {
+    const name = k.toLowerCase();
+    headers[name] = headers[name] === undefined ? v : `${headers[name]}${name === "cookie" ? "; " : ", "}${v}`;
+  }
+  const cookies = Object.entries(p.cookies).map(([k, v]) => `${k}=${v}`);
+  if (cookies.length) headers.cookie = [headers.cookie, ...cookies].filter(Boolean).join("; ");
+  return headers;
+}
+
+/** Credentials compared as a server sees them: the effective headers, cookie pairs and order ignored. */
 function credentialKey(p: PrincipalSpec): string {
-  const headers = Object.entries(p.headers).map(([k, v]) => [k.toLowerCase(), v.trim()] as const);
-  const cookies = Object.entries(p.cookies).map(([k, v]) => [k.trim(), v.trim()] as const);
-  const sort = (xs: (readonly [string, string])[]) => [...xs].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : 1));
-  return JSON.stringify([sort(headers), sort(cookies)]);
+  const entries = Object.entries(effectiveHeaders(p)).map(([k, v]) =>
+    k === "cookie" ? [k, v.split(";").map((c) => c.trim()).filter(Boolean).sort().join("; ")] : [k, v.trim()],
+  );
+  return JSON.stringify(entries.sort((a, b) => (a[0]! < b[0]! ? -1 : 1)));
 }
 
 export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
@@ -106,7 +121,7 @@ export function parseHedateruConfig(raw: unknown): Parsed<HedateruConfig> {
     // DELETE is never a read: the victim's control request would delete its own resource.
     if (method === "DELETE" && !write) err(`${where}: a DELETE probe needs writePayload and verifyPath`);
     // Without the attacker canary a readback can never tell a write leak from a no-op.
-    if (write && method !== "DELETE" && !mentionsCanary(v.writePayload)) err(`${where}.writePayload: must contain {canary}`);
+    if (write && method !== "DELETE" && !fillsCanary(v.writePayload)) err(`${where}.writePayload: must contain {canary} in a string value`);
     const sourceHint = v.sourceHint === undefined ? undefined : str(v.sourceHint, `${where}.sourceHint`);
     if (id === undefined || method === undefined || layer === undefined || p === undefined || s === undefined) return undefined;
     return {

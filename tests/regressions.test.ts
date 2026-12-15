@@ -306,12 +306,24 @@ describe("H4/H5/H6: the config boundary", () => {
     const same = { ...PRINCIPALS.attacker, headers: { Authorization: "Bearer x" }, cookies: {} };
     const raw = { principals: { ...PRINCIPALS, victim: { ...PRINCIPALS.victim, headers: { authorization: "Bearer x" }, cookies: {} }, attacker: same }, targets: [readTarget()] };
     expect(errorsOf(raw)).toContain("principals: victim and attacker must use different credentials");
+    // The same request on the wire: a Cookie header on one side, a cookies map on the other.
+    const wire = {
+      principals: {
+        ...PRINCIPALS,
+        victim: { ...PRINCIPALS.victim, headers: { Cookie: "b=2; s=x" }, cookies: {} },
+        attacker: { ...PRINCIPALS.attacker, headers: {}, cookies: { s: "x", b: "2" } },
+      },
+      targets: [readTarget()],
+    };
+    expect(errorsOf(wire)).toContain("principals: victim and attacker must use different credentials");
     expect(errorsOf(config(readTarget()))).toEqual([]);
   });
 
   test("H6: a POST/PUT/PATCH write needs {canary} in writePayload; DELETE must be a write probe", () => {
     for (const method of ["POST", "PUT", "PATCH"] as const) {
-      expect(errorsOf(config(readTarget({ method, writePayload: { title: "fixed" }, verifyPath: "/doc/{resourceId}" })))).toContain("targets[0].writePayload: must contain {canary}");
+      for (const writePayload of [{ title: "fixed" }, { "{canary}": "key only, never filled" }]) {
+        expect(errorsOf(config(readTarget({ method, writePayload, verifyPath: "/doc/{resourceId}" })))).toContain("targets[0].writePayload: must contain {canary} in a string value");
+      }
     }
     expect(errorsOf(config(readTarget({ method: "DELETE" })))).toContain("targets[0]: a DELETE probe needs writePayload and verifyPath");
     expect(errorsOf(config(readTarget({ method: "DELETE", layer: "cache" })))).toContain("targets[0]: a DELETE probe needs writePayload and verifyPath");
@@ -484,7 +496,7 @@ describe("H10/M2/M3: source discovery", () => {
   });
 
   test("H10: the use-server check is linear on a pathological comment prologue", () => {
-    const text = `${"/**/".repeat(5000)}x`;
+    const text = `${"/**/".repeat(20000)}x`;
     const started = performance.now();
     expect(hasUseServerDirective(text)).toBe(false);
     expect(discoverProjectSources(root).map((s) => s.file)).not.toContain("lib/redos.ts");
@@ -601,6 +613,14 @@ describe("H11: MCP framing is bounded and recovers", () => {
       { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
       { jsonrpc: "2.0", id: 7, result: {} },
     ]);
+  });
+
+  test.each([
+    ["oversized", `Content-Length: ${MAX_MESSAGE_BYTES + 1}\r\n\r\n`],
+    ["negative", "Content-Length: -5\r\n\r\n"],
+  ])("H11: a %s frame whose body holds a false header still lets the real next frame through", async (_name, bad) => {
+    const replies = await exchange(`${bad}{"note":"Content-Length: 5"}`, frame(ping(7)));
+    expect(replies.map((r) => r.error?.code ?? r.id)).toEqual([-32700, 7]);
   });
 
   test("H11: an oversized newline message gets -32700, and the next line is still answered", async () => {
