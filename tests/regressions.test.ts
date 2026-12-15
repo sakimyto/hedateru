@@ -869,6 +869,60 @@ describe("H10/M2/M3: source discovery", () => {
         "})",
       ].join("\n"),
     );
+    write(
+      root,
+      "app/api/ts-shapes/destructured-touching/route.ts",
+      [
+        "export const { GET, POST } = {",
+        "  GET: () => {",
+        "    return 1",
+        "  }, POST: () => createAdminClient()",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/export-touching/route.ts",
+      [
+        "export const GET = () => {",
+        "  return 1",
+        "}; export const POST = () => createAdminClient();",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/computed-override/route.ts",
+      [
+        'const key: string = "GET"',
+        "export const { GET, POST } = {",
+        "  GET: () => 1,",
+        "  POST: () => 2,",
+        "  [key]: () => createAdminClient()",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/computed-static/route.ts",
+      [
+        "export const { GET, POST } = {",
+        '  ["GET"]: () => createAdminClient(),',
+        "  POST: () => 2",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/computed-before/route.ts",
+      [
+        'const key: string = "OTHER"',
+        "export const { GET, POST } = {",
+        "  GET: () => 1,",
+        "  [key]: () => createAdminClient(),",
+        "  POST: () => createAdminClient()",
+        "}",
+      ].join("\n"),
+    );
     write(outside, "secret/route.ts", '"use server";\nexport const leak = "service_role";\n');
     mkdirSync(join(root, "app/api/linked"), { recursive: true });
     symlinkSync(join(outside, "secret/route.ts"), join(root, "app/api/linked/route.ts"));
@@ -944,6 +998,16 @@ describe("H10/M2/M3: source discovery", () => {
     expect(resolveSourceHint(sources, { id: "d3g", method: "GET", path: "/api/ts-shapes/destructured-alias" })).toBe("app/api/ts-shapes/destructured-alias/route.ts:2");
     expect(resolveSourceHint(sources, { id: "d3p", method: "POST", path: "/api/ts-shapes/destructured-alias" })).toBe("app/api/ts-shapes/destructured-alias/route.ts:3");
     expect(resolveSourceHint(sources, { id: "d4p", method: "POST", path: "/api/ts-shapes/destructured-call" })).toBe("app/api/ts-shapes/destructured-call/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "d5g", method: "GET", path: "/api/ts-shapes/destructured-touching" })).toBe("app/api/ts-shapes/destructured-touching/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d5p", method: "POST", path: "/api/ts-shapes/destructured-touching" })).toBe("app/api/ts-shapes/destructured-touching/route.ts:4");
+    expect(resolveSourceHint(sources, { id: "d6g", method: "GET", path: "/api/ts-shapes/export-touching" })).toBe("app/api/ts-shapes/export-touching/route.ts:1");
+    expect(resolveSourceHint(sources, { id: "d6p", method: "POST", path: "/api/ts-shapes/export-touching" })).toBe("app/api/ts-shapes/export-touching/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d7g", method: "GET", path: "/api/ts-shapes/computed-override" })).toBe("app/api/ts-shapes/computed-override/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d7p", method: "POST", path: "/api/ts-shapes/computed-override" })).toBe("app/api/ts-shapes/computed-override/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d8g", method: "GET", path: "/api/ts-shapes/computed-static" })).toBe("app/api/ts-shapes/computed-static/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d8p", method: "POST", path: "/api/ts-shapes/computed-static" })).toBe("app/api/ts-shapes/computed-static/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d9g", method: "GET", path: "/api/ts-shapes/computed-before" })).toBe("app/api/ts-shapes/computed-before/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d9p", method: "POST", path: "/api/ts-shapes/computed-before" })).toBe("app/api/ts-shapes/computed-before/route.ts:5");
   });
 
   test("H10/M3: a deeply nested file that overflows ts.createSourceFile is skipped cleanly in discover and live CLI verify", async () => {

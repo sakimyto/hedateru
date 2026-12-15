@@ -14,6 +14,7 @@ export interface SourceHint {
   readonly line: number;
   /** `file:line`, relative to the scanned root. */
   readonly sourceHint: string;
+  readonly offset?: number;
 }
 
 export interface DiscoveredSource {
@@ -22,7 +23,7 @@ export interface DiscoveredSource {
   readonly kind: "route-handler" | "server-action";
   /** `/api/...` for route handlers, null for Server Actions. */
   readonly routePath: string | null;
-  readonly exports: readonly { readonly name: string; readonly line: number; readonly endLine?: number }[];
+  readonly exports: readonly { readonly name: string; readonly line: number; readonly endLine?: number; readonly start?: number; readonly end?: number }[];
   readonly hints: readonly SourceHint[];
 }
 
@@ -37,6 +38,10 @@ const LINE_HINTS: readonly [SourceHintKind, RegExp][] = [
   ["service-role", /service_role|SERVICE_ROLE/],
   ["admin-client", /\bcreateAdminClient\b|\bsupabaseAdmin\b|\badminClient\b/],
 ];
+const GLOBAL_LINE_HINTS: readonly [SourceHintKind, RegExp][] = LINE_HINTS.map(([kind, re]) => [
+  kind,
+  new RegExp(re.source, `${re.flags.replace("g", "")}g`),
+]);
 
 /** True when the file's directive prologue holds "use server". One left-to-right pass, no backtracking. */
 export function hasUseServerDirective(text: string): boolean {
@@ -93,20 +98,43 @@ export function discoverProjectSources(rootDir: string): DiscoveredSource[] {
       continue;
     }
     const lines = text.split("\n");
-    const hints: SourceHint[] = [];
-    const hint = (kind: SourceHintKind, index: number) => hints.push({ kind, line: index + 1, sourceHint: `${file}:${index + 1}` });
-    lines.forEach((line, i) => {
-      for (const [kind, pattern] of LINE_HINTS) if (pattern.test(line)) hint(kind, i);
-    });
-    // A query with no tenant scope, judged per isolated block: module prologue and each export's true brace range.
-    const checkScope = (startIdx: number, endExclusive: number) => {
-      const block = lines.slice(startIdx, endExclusive);
-      const firstQuery = block.findIndex((line) => QUERY.test(line));
-      if (firstQuery >= 0 && !block.some((line) => TENANT_SCOPE.test(line))) hint("missing-tenant-filter", startIdx + firstQuery);
+    const lineStarts: number[] = [];
+    let pos = 0;
+    for (const line of lines) {
+      lineStarts.push(pos);
+      pos += line.length + 1;
+    }
+    const lineOfOffset = (offset: number): number => {
+      let lo = 0;
+      let hi = lineStarts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid]! <= offset) lo = mid;
+        else hi = mid - 1;
+      }
+      return lo + 1;
     };
-    checkScope(0, exports[0] ? exports[0].line - 1 : lines.length);
-    for (const exp of exports) checkScope(exp.line - 1, exp.endLine);
-    hints.sort((a, b) => a.line - b.line);
+    const hints: SourceHint[] = [];
+    const hint = (kind: SourceHintKind, lineNum: number, offset: number) =>
+      hints.push({ kind, line: lineNum, sourceHint: `${file}:${lineNum}`, offset });
+    lines.forEach((line, i) => {
+      const base = lineStarts[i]!;
+      for (const [kind, pattern] of GLOBAL_LINE_HINTS) {
+        for (const m of line.matchAll(pattern)) hint(kind, i + 1, base + m.index!);
+      }
+    });
+    // A query with no tenant scope, judged per isolated AST character span: module prologue and each export.
+    const checkScope = (startOffset: number, endOffset: number) => {
+      const slice = text.slice(startOffset, endOffset);
+      const firstQuery = QUERY.exec(slice);
+      if (firstQuery && !TENANT_SCOPE.test(slice)) {
+        const offset = startOffset + firstQuery.index;
+        hint("missing-tenant-filter", lineOfOffset(offset), offset);
+      }
+    };
+    checkScope(0, exports[0] ? exports[0].start : text.length);
+    for (const exp of exports) checkScope(exp.start, exp.end);
+    hints.sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0) || a.line - b.line);
     found.push({ file, kind, routePath, exports, hints });
   }
   return found.sort((a, b) => a.file.localeCompare(b.file));
@@ -131,11 +159,17 @@ export function resolveSourceHint(sources: readonly DiscoveredSource[], target: 
   return null;
 }
 
-/** A hint inside exactly this export's AST span, else the export line itself. */
-function pickLine(source: DiscoveredSource, handler: { readonly name: string; readonly line: number; readonly endLine?: number }): string {
+/** A hint inside exactly this export's AST character/line span, else the export line itself. */
+function pickLine(
+  source: DiscoveredSource,
+  handler: { readonly name: string; readonly line: number; readonly endLine?: number; readonly start?: number; readonly end?: number },
+): string {
   const nextExport = source.exports.find((e) => e.line > handler.line)?.line ?? Infinity;
-  const end = handler.endLine ?? nextExport - 1;
-  const inside = source.hints.find((h) => h.line >= handler.line && h.line <= end);
+  const endLine = handler.endLine ?? nextExport - 1;
+  const inside =
+    handler.start !== undefined && handler.end !== undefined
+      ? source.hints.find((h) => (h.offset !== undefined ? h.offset >= handler.start! && h.offset < handler.end! : h.line >= handler.line && h.line <= endLine))
+      : source.hints.find((h) => h.line >= handler.line && h.line <= endLine);
   return inside?.sourceHint ?? `${source.file}:${handler.line}`;
 }
 
@@ -164,7 +198,11 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
 }
 
 function staticPropName(name: ts.PropertyName): string | null {
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapExpr(name.expression);
+    if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) return inner.text;
+  }
   return null;
 }
 
@@ -173,6 +211,14 @@ function resolveObjectLiteralProperty(obj: ts.ObjectLiteralExpression, propName:
   for (const prop of obj.properties) {
     if (ts.isSpreadAssignment(prop)) {
       matched = null; // A later spread may overwrite the static property.
+      continue;
+    }
+    if (prop.name && ts.isComputedPropertyName(prop.name) && staticPropName(prop.name) === null) {
+      matched = null; // A later dynamic computed property may overwrite any earlier key.
+      continue;
+    }
+    if (ts.isSetAccessorDeclaration(prop) && staticPropName(prop.name) === propName) {
+      matched = null;
       continue;
     }
     if (
@@ -188,15 +234,29 @@ function resolveObjectLiteralProperty(obj: ts.ObjectLiteralExpression, propName:
   return matched;
 }
 
-/** Exact 1-based [line, endLine] spans of top-level exported handlers/actions via TypeScript AST; null on parser overflow. */
-function extractExports(file: string, text: string): { name: string; line: number; endLine: number }[] | null {
+interface ExportSpan {
+  readonly name: string;
+  readonly line: number;
+  readonly endLine: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Exact 1-based line and 0-based char [start, end) spans of top-level exported handlers/actions via TypeScript AST; null on parser overflow. */
+function extractExports(file: string, text: string): ExportSpan[] | null {
   try {
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, scriptKindOf(file));
-    const spanOf = (node: ts.Node) => ({
-      line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
-      endLine: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1,
-    });
-    const out: { name: string; line: number; endLine: number }[] = [];
+    const spanOf = (node: ts.Node) => {
+      const start = node.getStart(sf);
+      const end = node.getEnd();
+      return {
+        line: sf.getLineAndCharacterOfPosition(start).line + 1,
+        endLine: sf.getLineAndCharacterOfPosition(end).line + 1,
+        start,
+        end,
+      };
+    };
+    const out: ExportSpan[] = [];
     for (const stmt of sf.statements) {
       if (!ts.canHaveModifiers(stmt) || !ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
       if (ts.isFunctionDeclaration(stmt) && stmt.name) {
@@ -218,15 +278,17 @@ function extractExports(file: string, text: string): { name: string; line: numbe
               if (prop) {
                 out.push({ name: el.name.text, ...spanOf(prop) });
               } else {
-                const elLine = sf.getLineAndCharacterOfPosition(el.name.getStart(sf)).line + 1;
-                out.push({ name: el.name.text, line: elLine, endLine: elLine });
+                const start = el.name.getStart(sf);
+                const end = el.name.getEnd();
+                const elLine = sf.getLineAndCharacterOfPosition(start).line + 1;
+                out.push({ name: el.name.text, line: elLine, endLine: elLine, start, end });
               }
             }
           }
         }
       }
     }
-    return out.sort((a, b) => a.line - b.line);
+    return out.sort((a, b) => a.start - b.start);
   } catch {
     return null;
   }
