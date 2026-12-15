@@ -829,6 +829,46 @@ describe("H10/M2/M3: source discovery", () => {
         "}",
       ].join("\n"),
     );
+    write(
+      root,
+      "app/api/ts-shapes/destructured-obj/route.ts",
+      [
+        "export const { GET, POST } = {",
+        "  GET: async () => Response.json(createAdminClient()),",
+        "  POST: async () => Response.json(1)",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/destructured-rev/route.ts",
+      [
+        "export const { GET, POST } = {",
+        "  GET: async () => Response.json(1),",
+        "  POST: async () => Response.json(createAdminClient())",
+        "}",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/destructured-alias/route.ts",
+      [
+        "export const { getHandler: GET, POST } = ({",
+        "  getHandler: () => createAdminClient(),",
+        "  POST: () => Response.json(1)",
+        "} as const)",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "app/api/ts-shapes/destructured-call/route.ts",
+      [
+        "export const { GET, POST } = makeHandlers({",
+        "  GET: () => createAdminClient(),",
+        "  POST: () => Response.json(1)",
+        "})",
+      ].join("\n"),
+    );
     write(outside, "secret/route.ts", '"use server";\nexport const leak = "service_role";\n');
     mkdirSync(join(root, "app/api/linked"), { recursive: true });
     symlinkSync(join(outside, "secret/route.ts"), join(root, "app/api/linked/route.ts"));
@@ -897,6 +937,38 @@ describe("H10/M2/M3: source discovery", () => {
     expect(resolveSourceHint(sources, { id: "t17", method: "GET", path: "/api/ts-shapes/non-null-space" })).toBe("app/api/ts-shapes/non-null-space/route.ts:1");
     expect(resolveSourceHint(sources, { id: "t18", method: "GET", path: "/api/ts-shapes/non-null-comment" })).toBe("app/api/ts-shapes/non-null-comment/route.ts:1");
     expect(resolveSourceHint(sources, { id: "t19", method: "GET", path: "/api/ts-shapes/arrow-multiline-ret" })).toBe("app/api/ts-shapes/arrow-multiline-ret/route.ts:4");
+    expect(resolveSourceHint(sources, { id: "d1g", method: "GET", path: "/api/ts-shapes/destructured-obj" })).toBe("app/api/ts-shapes/destructured-obj/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d1p", method: "POST", path: "/api/ts-shapes/destructured-obj" })).toBe("app/api/ts-shapes/destructured-obj/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d2g", method: "GET", path: "/api/ts-shapes/destructured-rev" })).toBe("app/api/ts-shapes/destructured-rev/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d2p", method: "POST", path: "/api/ts-shapes/destructured-rev" })).toBe("app/api/ts-shapes/destructured-rev/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d3g", method: "GET", path: "/api/ts-shapes/destructured-alias" })).toBe("app/api/ts-shapes/destructured-alias/route.ts:2");
+    expect(resolveSourceHint(sources, { id: "d3p", method: "POST", path: "/api/ts-shapes/destructured-alias" })).toBe("app/api/ts-shapes/destructured-alias/route.ts:3");
+    expect(resolveSourceHint(sources, { id: "d4p", method: "POST", path: "/api/ts-shapes/destructured-call" })).toBe("app/api/ts-shapes/destructured-call/route.ts:1");
+  });
+
+  test("H10/M3: a deeply nested file that overflows ts.createSourceFile is skipped cleanly in discover and live CLI verify", async () => {
+    ensureBuilt();
+    const mixed = mkdtempSync(join(tmpdir(), "hedateru-nested-"));
+    const demo = await startDemoApp("faulty");
+    try {
+      write(mixed, "app/api/nested-boom/route.ts", `export const GET = () => ${"(".repeat(5000)}1${")".repeat(5000)};\n`);
+      write(mixed, "app/api/actions/get-doc/route.ts", "export async function POST() {\n  const admin = createAdminClient();\n  return Response.json(admin);\n}\n");
+      const discovered = discoverProjectSources(mixed);
+      expect(discovered.some((s) => s.file === "app/api/nested-boom/route.ts")).toBe(true);
+      expect(resolveSourceHint(discovered, { id: "get-doc", method: "POST", path: "/api/actions/get-doc" })).toBe("app/api/actions/get-doc/route.ts:2");
+
+      const cfgPath = join(mixed, "config.json");
+      writeFileSync(cfgPath, JSON.stringify(demo.config()));
+      const res = await runCli(["verify", demo.baseUrl, "--config", cfgPath, "--source", mixed]);
+      expect(res.code).toBe(1);
+      const report = JSON.parse(res.stdout) as VerifyReport;
+      expect(report.summary.errorCount).toBe(7);
+      const getDoc = report.rootCauses.find((r) => r.target.id === "get-doc");
+      expect(getDoc?.sourceHint).toBe("app/api/actions/get-doc/route.ts:2");
+    } finally {
+      await demo.close();
+      rmSync(mixed, { recursive: true, force: true });
+    }
   });
 });
 

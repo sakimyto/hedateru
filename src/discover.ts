@@ -84,8 +84,15 @@ export function discoverProjectSources(rootDir: string): DiscoveredSource[] {
     const route = ROUTE_FILE.exec(file);
     const isAction = !route && (hasUseServerDirective(text) || ACTION_PATH.test(file));
     if (!route && !isAction) continue;
-    const lines = text.split("\n");
+    const routePath = route ? `/${route[1]!.split("/").filter((s) => s && !/^\(.*\)$/.test(s)).join("/")}` : null;
+    const kind: DiscoveredSource["kind"] = route ? "route-handler" : "server-action";
     const exports = extractExports(file, text);
+    if (!exports) {
+      // Skip only the unparseable file (e.g. RangeError on extreme nesting) so other files still report hints.
+      found.push({ file, kind, routePath, exports: [], hints: [] });
+      continue;
+    }
+    const lines = text.split("\n");
     const hints: SourceHint[] = [];
     const hint = (kind: SourceHintKind, index: number) => hints.push({ kind, line: index + 1, sourceHint: `${file}:${index + 1}` });
     lines.forEach((line, i) => {
@@ -100,13 +107,7 @@ export function discoverProjectSources(rootDir: string): DiscoveredSource[] {
     checkScope(0, exports[0] ? exports[0].line - 1 : lines.length);
     for (const exp of exports) checkScope(exp.line - 1, exp.endLine);
     hints.sort((a, b) => a.line - b.line);
-    found.push({
-      file,
-      kind: route ? "route-handler" : "server-action",
-      routePath: route ? `/${route[1]!.split("/").filter((s) => s && !/^\(.*\)$/.test(s)).join("/")}` : null,
-      exports,
-      hints,
-    });
+    found.push({ file, kind, routePath, exports, hints });
   }
   return found.sort((a, b) => a.file.localeCompare(b.file));
 }
@@ -145,34 +146,90 @@ function scriptKindOf(file: string): ts.ScriptKind {
   return ts.ScriptKind.TS;
 }
 
-/** Exact 1-based [line, endLine] spans of top-level exported handlers/actions via TypeScript AST. */
-function extractExports(file: string, text: string): { name: string; line: number; endLine: number }[] {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, scriptKindOf(file));
-  const spanOf = (node: ts.Node) => ({
-    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
-    endLine: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1,
-  });
-  const out: { name: string; line: number; endLine: number }[] = [];
-  for (const stmt of sf.statements) {
-    if (!ts.canHaveModifiers(stmt) || !ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
-    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      if (!stmt.body) continue; // skip bodyless overload signatures
-      out.push({ name: stmt.name.text, ...spanOf(stmt) });
-    } else if (ts.isVariableStatement(stmt)) {
-      const decls = stmt.declarationList.declarations;
-      for (const decl of decls) {
-        const span = decls.length === 1 ? spanOf(stmt) : spanOf(decl);
-        if (ts.isIdentifier(decl.name)) {
-          out.push({ name: decl.name.text, ...span });
-        } else if (ts.isObjectBindingPattern(decl.name)) {
-          for (const el of decl.name.elements) {
-            if (ts.isIdentifier(el.name)) out.push({ name: el.name.text, ...span });
+function unwrapExpr(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur)
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    return cur;
+  }
+}
+
+function staticPropName(name: ts.PropertyName): string | null {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
+  return null;
+}
+
+function resolveObjectLiteralProperty(obj: ts.ObjectLiteralExpression, propName: string): ts.ObjectLiteralElementLike | null {
+  let matched: ts.ObjectLiteralElementLike | null = null;
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      matched = null; // A later spread may overwrite the static property.
+      continue;
+    }
+    if (
+      (ts.isPropertyAssignment(prop) ||
+        ts.isMethodDeclaration(prop) ||
+        ts.isShorthandPropertyAssignment(prop) ||
+        ts.isGetAccessorDeclaration(prop)) &&
+      staticPropName(prop.name) === propName
+    ) {
+      matched = prop;
+    }
+  }
+  return matched;
+}
+
+/** Exact 1-based [line, endLine] spans of top-level exported handlers/actions via TypeScript AST; null on parser overflow. */
+function extractExports(file: string, text: string): { name: string; line: number; endLine: number }[] | null {
+  try {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, scriptKindOf(file));
+    const spanOf = (node: ts.Node) => ({
+      line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+      endLine: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1,
+    });
+    const out: { name: string; line: number; endLine: number }[] = [];
+    for (const stmt of sf.statements) {
+      if (!ts.canHaveModifiers(stmt) || !ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+      if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+        if (!stmt.body) continue; // skip bodyless overload signatures
+        out.push({ name: stmt.name.text, ...spanOf(stmt) });
+      } else if (ts.isVariableStatement(stmt)) {
+        const decls = stmt.declarationList.declarations;
+        for (const decl of decls) {
+          const span = decls.length === 1 ? spanOf(stmt) : spanOf(decl);
+          if (ts.isIdentifier(decl.name)) {
+            out.push({ name: decl.name.text, ...span });
+          } else if (ts.isObjectBindingPattern(decl.name)) {
+            const initExpr = decl.initializer ? unwrapExpr(decl.initializer) : null;
+            const objLit = initExpr && ts.isObjectLiteralExpression(initExpr) ? initExpr : null;
+            for (const el of decl.name.elements) {
+              if (el.dotDotDotToken || !ts.isIdentifier(el.name)) continue;
+              const propName = el.propertyName ? staticPropName(el.propertyName) : el.name.text;
+              const prop = objLit && propName !== null ? resolveObjectLiteralProperty(objLit, propName) : null;
+              if (prop) {
+                out.push({ name: el.name.text, ...spanOf(prop) });
+              } else {
+                const elLine = sf.getLineAndCharacterOfPosition(el.name.getStart(sf)).line + 1;
+                out.push({ name: el.name.text, line: elLine, endLine: elLine });
+              }
+            }
           }
         }
       }
     }
+    return out.sort((a, b) => a.line - b.line);
+  } catch {
+    return null;
   }
-  return out;
 }
 
 type SegmentKind = "static" | "dynamic" | "catch-all" | "optional-catch-all";
