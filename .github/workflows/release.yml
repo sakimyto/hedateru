@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Verify tagged commit is on main
+        run: git fetch origin main && git merge-base --is-ancestor HEAD origin/main
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify release tag matches package.json version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { appendFileSync, readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            assert.match(pkg.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+            assert.equal(process.env.RELEASE_TAG, "v" + pkg.version);
+            appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkg.version}\n`);
+          '
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck, build, test and demo
+        run: |
+          bun run typecheck
+          bun run build
+          bun test
+          node dist/cli.js demo --format json
+          if grep -rn typescript dist/*.d.ts; then exit 1; fi
+
+      - name: Exercise packed package with Node alone
+        run: node scripts/consumer-smoke.mjs
+
+      - name: Pack verified release tarball
+        run: |
+          mkdir -p .release
+          npm pack --pack-destination .release
+          (cd .release && sha256sum *.tgz > sha256sums.txt)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-files
+          path: .release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [verify]
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files
+          path: .release
+
+      - name: Publish verified tarball to npm via OIDC
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm publish ".release/sakimyto-hedateru-${RELEASE_VERSION}.tgz" --provenance --access public --registry https://registry.npmjs.org/
+
+  github-release:
+    needs: [verify, publish]
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files
+          path: .release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ".release/sakimyto-hedateru-${RELEASE_VERSION}.tgz" ".release/sha256sums.txt" --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              ".release/sakimyto-hedateru-${RELEASE_VERSION}.tgz" \
+              ".release/sha256sums.txt" \
+              --title "@sakimyto/hedateru ${RELEASE_TAG}" \
+              --generate-notes \
+              --latest \
+              --verify-tag
+          fi
