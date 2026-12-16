@@ -15,6 +15,10 @@ export function checkPublishedEvidence({ audit, installed, version, commit }) {
   const sha512 = Buffer.from(installed.integrity.slice(7), "base64").toString("hex");
   assert.deepEqual(audit.invalid, []);
   assert.deepEqual(audit.missing, []);
+  assert.ok(
+    Array.isArray(audit?.verified),
+    "npm audit signatures JSON output is missing verified attestation bundles; use an npm CLI supporting `npm audit signatures --json --include-attestations` (verified on npm 11.12.1+)",
+  );
   const matches = audit.verified.filter(
     (item) => item.name === name && item.version === version && item.location === `node_modules/${name}` && item.registry === registry,
   );

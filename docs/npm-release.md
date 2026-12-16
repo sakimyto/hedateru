@@ -8,6 +8,8 @@ The [Release workflow](../.github/workflows/release.yml) uses npm Trusted Publis
 
 ## Verify a published release from the registry
 
+`--published` requires an npm CLI supporting `npm audit signatures --json --include-attestations` (verified on npm `11.12.1+`; older releases such as `11.4.2` omit `verified` attestation bundles, and `consumer-smoke.mjs --published` fails fast before contacting the registry if unsupported).
+
 A successful publish job can precede CDN propagation. Wait until the expected version resolves through its dist-tag before re-checking; never repeat a successful publish.
 
 ```sh

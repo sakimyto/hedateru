@@ -55,6 +55,12 @@ try {
 
   let expectedVersion = pkg.version;
   if (published) {
+    const npmVersion = npm(["--version"]).trim();
+    const auditHelp = npm(["audit", "signatures", "--help"]);
+    assert.ok(
+      auditHelp.includes("--include-attestations"),
+      `--published requires an npm CLI supporting \`npm audit signatures --json --include-attestations\` (verified on npm 11.12.1+; found npm ${npmVersion}). Upgrade npm and re-run.`,
+    );
     env.npm_config_ignore_scripts = "true";
     const { checkPublishedEvidence } = await import("./published-evidence.mjs");
     const registry = "--registry=https://registry.npmjs.org/";

@@ -96,4 +96,8 @@ test("release evidence binds the installed tarball to the trusted tag and workfl
   const missing = evidence("0.1.1");
   missing.audit.verified[0].attestationBundles = [];
   expect(() => checkPublishedEvidence(missing)).toThrow();
+
+  const legacy = evidence("0.1.1");
+  delete legacy.audit.verified;
+  expect(() => checkPublishedEvidence(legacy)).toThrow(/--include-attestations/);
 });
