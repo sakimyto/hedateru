@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,6 +17,7 @@ jobs:
   verify:
     outputs:
       version: ${{ steps.version.outputs.version }}
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -23,7 +25,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify tagged commit is on main
+      - name: Verify release commit is on main
         run: git fetch origin main && git merge-base --is-ancestor HEAD origin/main
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -35,19 +37,9 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Verify release tag matches package.json version
+      - name: Verify tag and resolve release plan
         id: version
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node --input-type=module -e '
-            import assert from "node:assert/strict";
-            import { appendFileSync, readFileSync } from "node:fs";
-            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
-            assert.match(pkg.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
-            assert.equal(process.env.RELEASE_TAG, "v" + pkg.version);
-            appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkg.version}\n`);
-          '
+        run: bun --no-env-file run scripts/release-plan.ts
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -60,8 +52,24 @@ jobs:
           node dist/cli.js demo --format json
           if grep -rn typescript dist/*.d.ts; then exit 1; fi
 
-      - name: Exercise packed package with Node alone
-        run: node scripts/consumer-smoke.mjs
+      - name: Rebuild the isolated prerelease package
+        if: steps.version.outputs.npm_tag == 'oidc-smoke' || steps.version.outputs.npm_tag == 'beta'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: npm pkg set "version=$RELEASE_VERSION" && bun run build
+
+      - name: Verify Node.js CLI and package exports
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            assert.equal(execFileSync(process.execPath, ["dist/cli.js", "--version"], { encoding: "utf8" }), pkg.version + "\n");
+            assert.deepEqual(Object.keys(pkg.exports).sort(), [".", "./package.json"]);
+            const mod = await import(pkg.name);
+            assert.equal(mod.TOOL_VERSION, pkg.version);
+          '
 
       - name: Pack verified release tarball
         run: |
@@ -69,14 +77,48 @@ jobs:
           npm pack --pack-destination .release
           (cd .release && sha256sum *.tgz > sha256sums.txt)
 
+      - name: Exercise packed package with Node alone
+        run: node scripts/consumer-smoke.mjs
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: release-files
+          include-hidden-files: true
           path: .release/*
           if-no-files-found: error
 
+  consumer-smoke:
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build dist
+        run: bun run build
+
+      - name: Exercise packed package with Node alone
+        run: node scripts/consumer-smoke.mjs
+
   publish:
-    needs: [verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, consumer-smoke]
     timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
@@ -96,11 +138,22 @@ jobs:
       - name: Publish verified tarball to npm via OIDC
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
         run: |
           set -euo pipefail
-          npm publish ".release/sakimyto-hedateru-${RELEASE_VERSION}.tgz" --provenance --access public --registry https://registry.npmjs.org/
+          number='(0|[1-9][0-9]*)'
+          version="${number}[.]${number}[.]${number}"
+          case "$NPM_TAG" in
+            latest) pattern="^${version}$" ;;
+            oidc-smoke) pattern="^${version}-oidc[.]${number}$" ;;
+            beta) pattern="^${version}-beta[.]${number}$" ;;
+            *) exit 1 ;;
+          esac
+          [[ "$RELEASE_VERSION" =~ $pattern ]] || exit 1
+          npm publish ".release/sakimyto-hedateru-${RELEASE_VERSION}.tgz" --provenance --access public --tag "$NPM_TAG" --registry https://registry.npmjs.org/
 
   github-release:
+    if: needs.verify.outputs.npm_tag == 'latest'
     needs: [verify, publish]
     timeout-minutes: 10
     runs-on: ubuntu-latest

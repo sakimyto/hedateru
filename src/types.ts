@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
+import { readFileSync } from "node:fs";
 
 export const TOOL_NAME = "hedateru";
-export const TOOL_VERSION = "0.1.0";
+
+const PACKAGE_METADATA = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+  readonly version: string;
+};
+
+export const TOOL_VERSION: string = PACKAGE_METADATA.version;
 
 /** 0 clean, 1 confirmed violation (wins over partial), 2 invalid input, 3 incomplete with no violation. */
 export type ExitCode = 0 | 1 | 2 | 3;
@@ -158,7 +164,7 @@ export interface IncompleteProbe {
 
 export interface VerifyReport {
   readonly tool: "hedateru";
-  readonly version: "0.1.0";
+  readonly version: string;
   readonly partial: boolean;
   readonly summary: {
     readonly errorCount: number;
